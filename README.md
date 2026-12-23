@@ -299,7 +299,22 @@ mvn test -Pload-tests    # the 100 riders / 300 orders / 2 minute simulation (~3
 
 Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simulation-results.json`](docs/load-simulation-results.json)):
 
-{{LOAD_RESULTS}}
+| Metric | Result |
+|---|---|
+| Scenario | 100 riders (capacity 2), 10 restaurants, 50 customers, 300 orders paced over 120 s, riders pinging every 5 s from drifting positions |
+| Orders created / reached READY | 300 / 300 |
+| Orders assigned | **300** (0 unassigned, drain took 686 ms) |
+| Dispatch latency (READY → rider accepted) | **P50 293 ms · P95 584 ms · P99 721 ms** · mean 310 ms · max 834 ms (300 samples) |
+| Riders' activity | 2,325 location pings · 300 offers seen · 300 accepted · 0 late accepts |
+| Dispatch jobs failed | 0 |
+| Double assignments | **0** |
+| Orders with more than one assignment | **0** |
+| Duplicate active reservations | **0** |
+| Capacity violations | **0** |
+
+Full JSON: [`docs/load-simulation-results.json`](docs/load-simulation-results.json) (written by the test itself, not hand-edited).
+
+*What the numbers mean:* latency is measured in PostgreSQL as `assignments.assigned_at − orders.ready_at` and is dominated by two waits — the dispatch poll tick (40 ms in tests) and the rider client's offer-poll interval (250–650 ms in the simulation). It is not a measure of dispatch computation time.
 
 ---
 

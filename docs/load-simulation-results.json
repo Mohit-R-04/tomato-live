@@ -1,0 +1,21 @@
+{
+  "scenario": {"riders": 100, "restaurants": 10, "customers": 50, "rider_capacity": 2, "orders": 300, "window_seconds": 120},
+  "window_started_at": "2026-12-23T14:25:16.007Z",
+  "orders_created": 300,
+  "orders_reaching_ready": 300,
+  "assignments": 300,
+  "unassigned_after_drain": 0,
+  "ready_but_never_assigned": 0,
+  "dispatch_jobs_failed": 0,
+  "dispatch_latency_ms": {"p50": 293.3, "p95": 584.2, "p99": 720.5, "mean": 309.9, "max": 833.7, "samples": 300},
+  "rider_activity": {"pings_sent": 2325, "offers_seen": 300, "offers_accepted": 300, "late_accepts_rejected": 0},
+  "invariants": {
+    "double_assignments": 0,
+    "orders_with_more_than_one_assignment": 0,
+    "duplicate_active_reservations": 0,
+    "capacity_violations": 0
+  },
+  "duration_seconds": 120.3,
+  "load_window_ms": 119631,
+  "drain_ms": 686
+}
