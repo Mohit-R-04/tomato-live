@@ -1,0 +1,13 @@
+.git
+.gitignore
+target
+.idea
+*.iml
+.vscode
+.env
+*.log
+.DS_Store
+scripts
+docs/load-simulation-results.json
+README.md
+ARCHITECTURE.md

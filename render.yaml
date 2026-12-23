@@ -1,0 +1,34 @@
+# Render blueprint (free-tier friendly). Create the Neon DB and Upstash Redis
+# first, then set the sync:false values in the Render dashboard.
+services:
+  - type: web
+    name: tomato-live
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: DATABASE_URL
+        sync: false          # jdbc:postgresql://...neon.tech/tomato?sslmode=require
+      - key: DB_USER
+        sync: false
+      - key: DB_PASSWORD
+        sync: false
+      - key: REDIS_URL
+        sync: false          # rediss://default:<password>@<host>:6379
+      - key: JWT_SECRET
+        generateValue: true
+      - key: PAYMENT_WEBHOOK_SECRET
+        value: whsec_aiopen_r2_test
+      - key: EVAL_MODE
+        value: "true"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-2.0-flash
+      - key: JAVA_OPTS
+        value: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -Xss512k"
+      - key: DB_POOL_SIZE
+        value: "5"

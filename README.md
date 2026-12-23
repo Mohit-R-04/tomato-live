@@ -1,0 +1,419 @@
+# Tomato Live
+
+Backend for a city-scale food delivery dispatch system: orders, signed payments, an asynchronous
+queue-driven dispatch engine that assigns the nearest free rider without ever double-assigning or
+overloading a rider, live SSE tracking with an updating ETA, and an AI support assistant that
+answers only from real order data.
+
+Built for the **India AI Open — Backend Engineering Challenge (Round 2)**.
+
+* **Deployed API:** _add your Render URL here after deploying_ (e.g. `https://tomato-live.onrender.com`)
+* **Swagger / OpenAPI:** `{BASE_URL}/docs` (also `/v3/api-docs`)
+* **Health:** `{BASE_URL}/health` and `{BASE_URL}/actuator/health`
+
+---
+
+## 1. Overview
+
+One city, 50,000 orders/day. When food is ready the nearest available rider must be offered the
+order within seconds; one order never goes to two riders, a rider never carries more than their
+capacity, customers watch the rider move live with an ETA, payments arrive as signed webhooks, and
+support questions are answered from tool calls over the real order store.
+
+Architecture is a **modular monolith**: a single Spring Boot 3 (Java 21) application with clear module
+boundaries, PostgreSQL as the source of truth and durable job queue, and Redis GEO for live rider
+presence. See [ARCHITECTURE.md](ARCHITECTURE.md) for diagrams and the full design.
+
+---
+
+## 2. Features
+
+| Area | What is implemented |
+|---|---|
+| **Auth (M1)** | Registration + login, BCrypt (cost 10), JWT access tokens, 4 roles (`CUSTOMER`, `RESTAURANT`, `RIDER`, `ADMIN`), resource ownership checks, Bean Validation on every request, one error envelope with correlation id. |
+| **Orders (M2)** | `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERED` state machine, cancellation rules by role/state, idempotent creation via `Idempotency-Key` (stores key + SHA-256 request hash; replay returns original order, different payload is `409`), totals computed server-side, payment gate before `ACCEPTED`. |
+| **Rider locations (M3)** | `POST /api/riders/{id}/location` → Redis `GEOADD` + heartbeat `ZADD`; nearest-rider via `GEOSEARCH BYRADIUS ASC WITHDIST`; riders silent > 60 s marked `OFFLINE` (and removed from the live GEO set); throttled Postgres snapshot of last position. |
+| **Dispatch (M4)** | READY inserts a `dispatch_jobs` row in the same transaction; `FOR UPDATE SKIP LOCKED` workers claim jobs; nearest-first candidate scan; atomic capacity reservation (`SELECT … FOR UPDATE` + trigger); 30 s offers; accept, decline, expiry; reservation released and next rider tried; lease-based crash recovery. Zero double assignments under load (proven by tests). |
+| **Tracking (M5)** | `GET /api/orders/{id}/track` SSE: immediate snapshot, `status`, `location`, `eta` events with event ids, heartbeats, ownership check, cleanup on disconnect/terminal state, ETA recomputed on every ping from real rider positions. |
+| **Payments (M6)** | `POST /api/payments/webhook`: HMAC-SHA256 over `t.rawBody`, constant-time compare, timestamp tolerance 300 s, replay-safe via `payment_events` PK, amount and order validation, idempotent settlement. |
+| **AI support (M7)** | `POST /api/support/ask` with Gemini function calling over four backend tools (`getOrderDetails`, `getRiderLocation`, `calculateETA`, `getDelayReason`), deterministic delay classification (`RESTAURANT_DELAY`, `RIDER_UNAVAILABLE`, `TRAFFIC_DELAY`, `PAYMENT_DELAY`, `UNKNOWN`), timeouts and a grounded deterministic fallback when no key is configured. |
+| **Eval hooks** | `POST /api/eval/actors` (creates real users/profiles + live rider pings, returns ids + JWTs), `GET /api/riders/{id}/offers` — exact response shapes, gated by `EVAL_MODE=true`. |
+| **Engineering** | Flyway migrations, constraint-backed invariants, Testcontainers integration tests, transaction outbox, structured logs with correlation ids, OpenAPI docs, Dockerfile, Render/Neon/Upstash config. |
+
+**Good-to-have:** G1 integration tests for dispatch races ✅ · G2 simulator script ✅ (`scripts/simulate.mjs` and the tagged load test).
+
+**Bonus:** not implemented (batching two orders per route, surge-aware assignment, rate limiting). No partial versions are included.
+
+---
+
+## 3. Technology stack
+
+| Layer | Choice |
+|---|---|
+| Language / runtime | Java 21 |
+| Framework | Spring Boot 3.3.5 (Web, Security, Data JPA, Data Redis, Validation, Actuator) |
+| Build | Maven 3.9 |
+| Database | PostgreSQL 14+ (tested on 16), Flyway migrations, Hibernate `ddl-auto: validate` |
+| Cache / geo | Redis 7 (`GEO` + sorted sets) via Lettuce |
+| Queue | PostgreSQL table + `FOR UPDATE SKIP LOCKED` |
+| Realtime | Spring MVC `SseEmitter` |
+| Auth | `jjwt` 0.12.6 (HS256) |
+| Docs | springdoc-openapi 2.6.0 (`/docs`) |
+| AI | Gemini REST API (`generateContent` + `functionDeclarations`) |
+| Tests | JUnit 5, AssertJ, Testcontainers 1.21.3 (Postgres + Redis) |
+| Deploy | Docker, Render (app), Neon (Postgres), Upstash (Redis) |
+
+---
+
+## 4. Prerequisites
+
+* JDK 21 (`java -version` → 21.x)
+* Maven 3.9+
+* Docker (for tests and for running Postgres/Redis locally)
+* Node 18+ only if you want to run `scripts/simulate.mjs`
+
+---
+
+## 5. Installation
+
+```bash
+git clone <your-repo-url> tomato-live
+cd tomato-live
+cp .env.example .env        # edit values as needed
+```
+
+---
+
+## 6. Environment variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `8080` | HTTP port (Render injects its own) |
+| `DATABASE_URL` | `jdbc:postgresql://localhost:5432/tomato` | JDBC URL (Neon needs `?sslmode=require`) |
+| `DB_USER` / `DB_PASSWORD` | `tomato` / `tomato` | Database credentials |
+| `DB_POOL_SIZE` | `10` | Hikari max pool (use 5 on free tiers) |
+| `REDIS_URL` | `redis://localhost:6379` | Use `rediss://…` for Upstash TLS |
+| `JWT_SECRET` | dev value | HS256 key, ≥ 32 bytes |
+| `JWT_TTL` | `PT24H` | Access token lifetime |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | `admin@tomato.live` / `Admin@12345` | Admin account seeded on first boot |
+| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` | Webhook HMAC secret — **keep the challenge value on the evaluated deployment** |
+| `PAYMENT_TOLERANCE_SECONDS` | `300` | Allowed clock skew for `t=` |
+| `EVAL_MODE` | `false` | Must be `true` to expose `POST /api/eval/actors` |
+| `GEMINI_API_KEY` | empty | Enables real Gemini answers; empty → grounded fallback |
+| `GEMINI_MODEL` | `gemini-2.0-flash` | Model name |
+| `GEMINI_TIMEOUT_MS` | `12000` | Connect/read timeout |
+| `DISPATCH_OFFER_TTL_SECONDS` | `30` | Offer validity |
+| `DISPATCH_RADIUS_KM` | `5` | Candidate search radius |
+| `CORS_ALLOWED_ORIGINS` | `*` | Comma-separated origins or `*` |
+| `DELIVERY_FEE` | `30.00` | Flat delivery fee added to subtotal |
+| `JAVA_OPTS` | `-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -Xss512k` | JVM flags for containers |
+
+Full list in [.env.example](.env.example). Secrets are only ever read from the environment; nothing is committed.
+
+---
+
+## 7. Database setup
+
+**Local (Docker):**
+
+```bash
+docker run -d --name tomato-pg -e POSTGRES_DB=tomato -e POSTGRES_USER=tomato -e POSTGRES_PASSWORD=tomato -p 5432:5432 postgres:16-alpine
+```
+
+**Neon (free tier):** create a project, copy the connection string and convert it to JDBC form:
+
+```
+DATABASE_URL=jdbc:postgresql://<user>:<password>@<host>/tomato?sslmode=require
+DB_USER=<user>
+DB_PASSWORD=<password>
+```
+
+Schema is created/upgraded automatically by Flyway on startup (`src/main/resources/db/migration/V1__init.sql`).
+
+---
+
+## 8. Redis setup
+
+**Local (Docker):**
+
+```bash
+docker run -d --name tomato-redis -p 6379:6379 redis:7-alpine
+```
+
+**Upstash (free tier):** create a Redis database and copy the TLS URL:
+
+```
+REDIS_URL=rediss://default:<password>@<host>:6379
+```
+
+---
+
+## 9. Run instructions
+
+**A. Local with Docker for Postgres/Redis:**
+
+```bash
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)   # macOS; any JDK 21 works
+mvn spring-boot:run
+```
+
+**B. Everything in Docker Compose:**
+
+```bash
+docker compose up --build
+# API on http://localhost:8080, docs at http://localhost:8080/docs
+```
+
+**C. Build and run the image manually:**
+
+```bash
+docker build -t tomato-live .
+docker run --rm -p 8080:8080 \
+  -e DATABASE_URL='jdbc:postgresql://host:5432/tomato' -e DB_USER=tomato -e DB_PASSWORD=tomato \
+  -e REDIS_URL='redis://host:6379' -e EVAL_MODE=true -e PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test \
+  tomato-live
+```
+
+**D. Quick smoke test:**
+
+```bash
+curl -s http://localhost:8080/health
+curl -s http://localhost:8080/actuator/health
+open http://localhost:8080/docs
+```
+
+Graceful shutdown is enabled (`server.shutdown=graceful`, 20 s drain) and the dispatch pool waits for in-flight jobs. `PORT` is honoured for Render.
+
+---
+
+## 10. API documentation
+
+Interactive OpenAPI UI: **`/docs`** — raw spec at `/v3/api-docs`.
+
+| Method & path | Auth | Purpose |
+|---|---|---|
+| `POST /api/auth/register` | – | Register customer / restaurant / rider |
+| `POST /api/auth/login` | – | Get JWT (`access_token`, `expires_in`, `user.profile_id`) |
+| `GET /api/auth/me` | any | Current user + profile id |
+| `POST /api/orders` | customer | Create order. `Idempotency-Key` header optional but honoured on retries |
+| `GET /api/orders/{id}` | owner / assigned rider / admin | Order JSON incl. `id`, `status`, `total`, `payment_status`, `rider_id` |
+| `GET /api/orders` | any | Role-scoped list (optional `?status=`) |
+| `POST /api/orders/{id}/status` | role-dependent | `{"status": "ACCEPTED" \| "READY" \| "PICKED_UP" \| "DELIVERED" \| "CANCELLED"}` |
+| `GET /api/orders/{id}/track` | owning customer / admin | SSE stream: `snapshot`, `status`, `location`, `eta` |
+| `POST /api/riders/{id}/location` | that rider | `{"lat":13.0827,"lng":80.2707}` — ping every ~5 s |
+| `GET /api/riders/{id}/location` | any authenticated | Latest known position |
+| `GET /api/riders/{id}` | any authenticated | Rider profile (capacity, online, last_seen_at) |
+| `POST /api/riders/{id}/availability` | that rider | `{"online": false}` takes the rider offline |
+| `GET /api/riders/{id}/offers` | that rider | `{"offers":[{"offer_id":"…","order_id":"…"}]}` |
+| `POST /api/riders/{id}/offers/{offerId}/accept` | that rider | Accept within TTL; `409 OFFER_EXPIRED` if late |
+| `POST /api/riders/{id}/offers/{offerId}/decline` | that rider | Decline; next rider is tried immediately |
+| `GET /api/restaurants/{id}` · `/menu` | any authenticated | Profile and menu |
+| `POST /api/restaurants/{id}/menu-items` | owner | Add a menu item |
+| `GET /api/restaurants/{id}/orders` | owner | Incoming orders (optional `?status=`) |
+| `POST /api/payments/webhook` | HMAC signature | Payment provider callback |
+| `POST /api/support/ask` | order participant / admin | `{"order_id":"…","question":"Where is my order?"}` |
+| `POST /api/eval/actors` | `EVAL_MODE=true` | Create riders/restaurants/customers, return ids + JWTs |
+| `GET /health`, `/actuator/health` | – | Liveness |
+
+JSON uses `snake_case` everywhere, matching the evaluator's contract.
+
+### Error envelope
+
+```json
+{
+  "timestamp": "2026-12-23T14:00:04.850Z",
+  "status": 409,
+  "code": "OFFER_EXPIRED",
+  "message": "This offer has expired and can no longer be accepted",
+  "path": "/api/riders/…/offers/…/accept",
+  "correlation_id": "b278ff0f"
+}
+```
+
+Codes you will see: `VALIDATION_ERROR`, `MALFORMED_REQUEST`, `UNAUTHENTICATED`, `FORBIDDEN`, `NOT_FOUND`, `INVALID_TRANSITION`, `PAYMENT_REQUIRED`, `IDEMPOTENCY_KEY_REUSED`, `OFFER_EXPIRED`, `OFFER_NOT_ACTIVE`, `CONFLICT`, `INVALID_SIGNATURE`, `SIGNATURE_EXPIRED`, `INTERNAL_ERROR`.
+
+### End-to-end example (curl)
+
+```bash
+BASE=http://localhost:8080
+
+# 1. seed actors (EVAL_MODE=true)
+ACTORS=$(curl -s -X POST $BASE/api/eval/actors -H 'Content-Type: application/json' \
+  -d '{"riders":1,"restaurants":1,"customers":1,"near":{"lat":13.0827,"lng":80.2707},"rider_capacity":2}')
+RIDER_ID=$(echo $ACTORS | jq -r '.riders[0].id');     RIDER_TOKEN=$(echo $ACTORS | jq -r '.riders[0].token')
+REST_ID=$(echo $ACTORS | jq -r '.restaurants[0].id');  REST_TOKEN=$(echo $ACTORS | jq -r '.restaurants[0].token')
+CUST_TOKEN=$(echo $ACTORS | jq -r '.customers[0].token')
+
+# 2. rider starts pinging
+curl -s -X POST $BASE/api/riders/$RIDER_ID/location -H "Authorization: Bearer $RIDER_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"lat":13.0827,"lng":80.2707}'
+
+# 3. customer orders (idempotent)
+ORDER=$(curl -s -X POST $BASE/api/orders -H "Authorization: Bearer $CUST_TOKEN" \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+  -d "{\"restaurant_id\":\"$REST_ID\",\"delivery_lat\":13.09,\"delivery_lng\":80.27,\"items\":[{\"name\":\"Tomato Dosa\",\"quantity\":2,\"unit_price\":210}]}")
+ORDER_ID=$(echo $ORDER | jq -r '.id'); TOTAL=$(echo $ORDER | jq -r '.total')
+
+# 4. signed payment webhook
+BODY="{\"id\":\"evt-1\",\"type\":\"payment.succeeded\",\"data\":{\"order_id\":\"$ORDER_ID\",\"amount\":$TOTAL}}"
+TS=$(date +%s); SIG=$(printf '%s.%s' "$TS" "$BODY" | openssl dgst -sha256 -hmac 'whsec_aiopen_r2_test' -hex | sed 's/^.* //')
+curl -s -X POST $BASE/api/payments/webhook -H 'Content-Type: application/json' \
+  -H "X-Signature: t=$TS,v1=$SIG" -d "$BODY"
+
+# 5. restaurant accepts and marks READY → dispatch happens asynchronously
+curl -s -X POST $BASE/api/orders/$ORDER_ID/status -H "Authorization: Bearer $REST_TOKEN" -H 'Content-Type: application/json' -d '{"status":"ACCEPTED"}'
+curl -s -X POST $BASE/api/orders/$ORDER_ID/status -H "Authorization: Bearer $REST_TOKEN" -H 'Content-Type: application/json' -d '{"status":"READY"}'
+
+# 6. rider sees the offer and accepts; customer can watch SSE
+curl -s $BASE/api/riders/$RIDER_ID/offers -H "Authorization: Bearer $RIDER_TOKEN"
+curl -s -N $BASE/api/orders/$ORDER_ID/track -H "Authorization: Bearer $CUST_TOKEN" -H 'Accept: text/event-stream'
+```
+
+---
+
+## 11. Test instructions
+
+```bash
+export JAVA_HOME=$(/usr/libexec/java_home -v 21)
+
+mvn test                 # 43 unit + integration tests (Testcontainers: Postgres + Redis)
+mvn test -Pload-tests    # the 100 riders / 300 orders / 2 minute simulation (~3 minutes)
+```
+
+**Test layout**
+
+| Test | Kind | Covers |
+|---|---|---|
+| `OrderStatusTest` | unit | full transition matrix, legality, terminal states |
+| `WebhookSignatureVerifierTest` | unit | valid, tampered, wrong secret, stale timestamp, malformed header, multi-v1 |
+| `EtaCalculatorTest` | unit | haversine distance, ETA formula, floor, linearity |
+| `DelayClassifierTest` | unit | every delay reason and its boundaries |
+| `OrderLifecycleIntegrationTest` | integration | register/login, idempotent create + key reuse, payment gate, role/ownership checks, full PLACED→DELIVERED through the queue, cancellation rules, validation envelope, admin access |
+| `PaymentWebhookIntegrationTest` | integration | forged/tampered/stale signatures, exact replay, second event id, amount mismatch, unknown order, unknown type, malformed body |
+| `DispatchConcurrencyIntegrationTest` | integration | capacity 1 never gets two orders, 8 concurrent accepts → one assignment, pickup/delivery frees capacity, **late accept after expiry → 409 + reservation released + job re-queued**, decline moves to next nearest, raw SQL attempts to violate each DB constraint are rejected |
+| `TrackingSseIntegrationTest` | integration | real SSE client: snapshot on connect, status push, location + ETA push on ping, pick-up push, DELIVERED + stream close, 403/401 |
+| `SupportAndEvalIntegrationTest` | integration | eval actors are real users with working JWTs, support answers contain real status and tools used, delay reason persisted, access control |
+| `LoadSimulationTest` (`@Tag("load")`) | load | 100 riders, 300 orders over 2 minutes, riders pinging every 5 s |
+
+### Load simulation results
+
+Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simulation-results.json`](docs/load-simulation-results.json)):
+
+{{LOAD_RESULTS}}
+
+---
+
+## 12. Deployment (free-first)
+
+| Piece | Service | Notes |
+|---|---|---|
+| App | **Render** free web service (Docker) | `render.yaml` blueprint included; Render sets `PORT`; health check `/health` |
+| Postgres | **Neon** free | Use the pooled endpoint; `DB_POOL_SIZE=5` on free tier |
+| Redis | **Upstash** free | TLS URL (`rediss://…`); Lettuce handles TLS from the URL |
+| AI | **Gemini API** free key | Set `GEMINI_API_KEY`; if absent, support answers use the grounded fallback |
+| Source | GitHub (public) | Push the repo; Render auto-deploys |
+
+### Step-by-step
+
+1. Push this repository to a public GitHub repo.
+2. Neon → create project → copy the JDBC URL (`?sslmode=require`) → set `DATABASE_URL`, `DB_USER`, `DB_PASSWORD` on Render.
+3. Upstash → create Redis DB → copy `rediss://…` → set `REDIS_URL`.
+4. Render → **New → Blueprint** → select the repo (uses `render.yaml`) or create a Docker web service manually with the env vars from [.env.example](.env.example). **Set `EVAL_MODE=true` and keep `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`.**
+5. Optional: add `GEMINI_API_KEY` from Google AI Studio.
+6. Verify: `curl https://<service>.onrender.com/health`, open `/docs`, call `POST /api/eval/actors`.
+7. Put the URL in the header of this README.
+
+### Free-tier limitations (honest notes)
+
+* **Render free instances sleep** after ~15 minutes idle; the first request afterwards takes ~30–60 s to cold start. Webhooks/SSE during sleep will fail until it wakes.
+* Free Render has **512 MB RAM**; the Dockerfile defaults to `MaxRAMPercentage=70` and Serial GC so the Spring Boot process fits. Postgres/Redis are external, so only the JVM lives in that 512 MB.
+* **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=5`.
+* **Upstash free** has a monthly command budget; the simulation and live pings consume commands (2 per ping). Riders' 5 s pings are the dominant consumer.
+* **Gemini free tier** has per-minute request limits; the support endpoint returns the deterministic fallback on quota errors/timeouts.
+* SSE connections are in-memory per instance; the free plan runs one instance, so no cross-instance fan-out is needed. Running more than one instance would require shared pub/sub for tracking (see ARCHITECTURE.md §11).
+
+---
+
+## 13. Test login credentials
+
+| Role | Email | Password | Notes |
+|---|---|---|---|
+| Admin | `admin@tomato.live` | `Admin@12345` | Overridable with `ADMIN_EMAIL` / `ADMIN_PASSWORD`; seeded on first boot |
+| Evaluator actors | `eval-rider-<batch>-N@eval.tomato.local` etc. | `EvalPass123!` | Created by `POST /api/eval/actors`; use the returned JWT directly |
+
+No other accounts are pre-seeded. Register your own with `POST /api/auth/register`.
+
+---
+
+## 14. Feature status
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| M1 Auth, roles, validation, error format | ✅ | `auth/`, `SecurityConfig`, `GlobalExceptionHandler`, `OrderLifecycleIntegrationTest` |
+| M2 State machine + idempotent orders | ✅ | `OrderStatus`, `OrderService`, `OrderStatusTest`, lifecycle + webhook tests |
+| M3 Rider locations, offline detection | ✅ | `rider/`, Redis GEO + heartbeat, `RiderOfflineScheduler` |
+| M4 Async dispatch, offers, capacity, races, crash recovery | ✅ | `dispatch/`, `PostgresDispatchQueue`, `DispatchWorker`, concurrency tests |
+| M5 SSE tracking + ETA | ✅ | `tracking/`, `TrackingSseIntegrationTest` |
+| M6 Signed idempotent payment webhook | ✅ | `payment/`, `PaymentWebhookIntegrationTest` |
+| M7 AI support with tool calls + delay classification | ✅ (Gemini path needs a key; fallback is deterministic and grounded) | `support/`, `SupportAndEvalIntegrationTest` |
+| Eval hooks | ✅ | `evaluation/` |
+| G1 race integration tests | ✅ | `DispatchConcurrencyIntegrationTest` |
+| G2 simulator (200 orders / 100 riders) | ✅ | `scripts/simulate.mjs`, `LoadSimulationTest` |
+| Bonus (batching / surge / rate limiting) | ❌ not implemented | — |
+
+---
+
+## 15. AI usage log
+
+**Inside the product**
+
+* `support/` calls Gemini `generateContent` with `functionDeclarations` for `getOrderDetails`, `getRiderLocation`, `calculateETA`, `getDelayReason`. The model must call tools before answering; results are returned as `functionResponse` parts; max 4 rounds; 12 s timeout.
+* Answers include `source: "gemini" | "fallback"` and the exact `tools_used` list so grounding is auditable.
+* Delay classification is **not** AI — it is a deterministic rule set so ops can trust and test the labels.
+* No API key is committed; `GEMINI_API_KEY` is an environment variable. With no key, the endpoint answers from the same tools with `source: "fallback"`.
+
+**While building this project**
+
+* AI coding assistance was used for scaffolding, code generation, test authoring and documentation drafting, under human direction.
+* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (43 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
+* The Gemini live path could not be executed in the build environment without an API key; only the transport, request/response shape (per Gemini `generateContent` REST spec) and the fallback/error handling are verified by tests. Configure `GEMINI_API_KEY` to enable it.
+
+---
+
+## 16. Known limitations
+
+* ETA is a straight-line distance ÷ assumed speed estimate (no routing provider); every ETA payload carries `method` and a note saying so.
+* SSE hub is in-process (single instance). Horizontal scale needs shared pub/sub.
+* Access tokens only (no refresh/rotation), 24 h lifetime.
+* Offer retries stop after 30 attempts (~90 s with 3 s backoff); the order stays `READY` unassigned and a `DISPATCH_FAILED` outbox event is recorded. There is no automatic ops dashboard built in.
+* Cancellation is disallowed once an order is `PICKED_UP`.
+* Bonus items (route batching, surge pricing, rate limiting) are intentionally absent rather than half-built.
+
+---
+
+## Project layout
+
+```
+src/main/java/com/tomato/
+├── TomatoApplication.java
+├── config/            security, OpenAPI, properties, async pool, admin seeding, health, correlation id
+├── auth/              users, JWT, register/login
+├── customer/          customer profile
+├── restaurant/        restaurant, menu, incoming orders
+├── rider/             rider profile, Redis GEO store, offline sweeper
+├── order/             order entity, state machine, idempotency, ports
+├── dispatch/          jobs, worker, processor, offers, reservations, assignments
+├── payment/           webhook verification, dedup ledger, settlement
+├── tracking/          SSE hub, ETA service, listeners
+├── support/           Gemini client, tools, delay classifier, fallback
+├── evaluation/        actor seeding
+├── infrastructure/    queue (PostgresDispatchQueue), outbox, schedulers
+└── common/            exceptions, security utils, geo math
+src/main/resources/
+├── application.yml
+└── db/migration/V1__init.sql
+src/test/java/com/tomato/ …
+docs/load-simulation-results.json
+scripts/simulate.mjs
+Dockerfile · docker-compose.yml · render.yaml · .env.example · ARCHITECTURE.md
+```
