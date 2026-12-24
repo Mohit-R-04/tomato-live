@@ -78,6 +78,14 @@ public class GlobalExceptionHandler {
                 .body(ErrorResponse.of(409, "CONFLICT", "The request conflicts with the current state of the resource", null, request.getRequestURI()));
     }
 
+    /** Client went away mid-stream (SSE disconnect, aborted large response): nothing to report. */
+    @ExceptionHandler({org.springframework.web.context.request.async.AsyncRequestNotUsableException.class,
+            org.apache.catalina.connector.ClientAbortException.class})
+    public ResponseEntity<ErrorResponse> handleClientDisconnect(Exception ex) {
+        log.debug("client disconnected before response completed: {}", ex.getMessage());
+        return null;
+    }
+
     @ExceptionHandler(NoResourceFoundException.class)
     public ResponseEntity<ErrorResponse> handleNotFound(NoResourceFoundException ex, HttpServletRequest request) {
         return ResponseEntity.status(HttpStatus.NOT_FOUND)

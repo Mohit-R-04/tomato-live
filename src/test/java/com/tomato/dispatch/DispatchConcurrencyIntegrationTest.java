@@ -182,8 +182,13 @@ class DispatchConcurrencyIntegrationTest extends AbstractIntegrationTest {
         String restaurantToken = actors.path("restaurants").get(0).path("token").asText();
         String customerToken = actors.path("customers").get(0).path("token").asText();
 
-        ping(nearRiderId, nearToken, lat, lng);                 // at the restaurant
-        ping(farRiderId, farToken, lat + 0.01, lng);            // ~1.1 km away
+        // Eval restaurants are jittered around `near`; pin riders relative to the restaurant's real position
+        // so "nearest" is deterministic (0 m vs ~1.1 km).
+        JsonNode restaurantProfile = json(exchange(HttpMethod.GET, "/api/restaurants/" + restaurantId, restaurantToken, null));
+        double restLat = restaurantProfile.path("lat").asDouble();
+        double restLng = restaurantProfile.path("lng").asDouble();
+        ping(nearRiderId, nearToken, restLat, restLng);
+        ping(farRiderId, farToken, restLat + 0.01, restLng);
 
         String orderId = createPaidReadyOrder(customerToken, restaurantToken, restaurantId, lat, lng);
 
