@@ -377,7 +377,7 @@ All 43 unit/integration tests still pass after these changes.
 2. Neon → create project → copy the JDBC URL (`?sslmode=require`) → set `DATABASE_URL`, `DB_USER`, `DB_PASSWORD` on Render. **Done — Neon project `tomato-live-asia`, Singapore (`aws-ap-southeast-1`).**
 3. Upstash → create Redis DB → copy `rediss://…` → set `REDIS_URL`. **Done — Upstash `tomato-live`, Mumbai (`ap-south-1`), TLS enabled.**
 4. Render → Docker web service `tomato-live`, Singapore, Free plan, health check `/health`, with `EVAL_MODE=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`. **Done — https://tomato-live-6udm.onrender.com.**
-5. Optional: add `GEMINI_API_KEY` from Google AI Studio (without it, `/api/support/ask` answers with `source: "fallback"` from the same tools).
+5. **Done — `GEMINI_API_KEY` is configured on Render** with `GEMINI_MODEL=gemini-3.5-flash-lite` (`gemini-2.0-flash` is retired by the Gemini API). Without a key, `/api/support/ask` answers with `source: "fallback"` from the same tools.
 6. Verify: `curl https://tomato-live-6udm.onrender.com/health`, open `/docs`, call `POST /api/eval/actors`.
 
 ### Live deployment verification
@@ -395,7 +395,7 @@ Verified against **https://tomato-live-6udm.onrender.com** (not locally):
 | Dispatch via Postgres queue | offer to nearest rider in 0.7–3.1 s across runs on a free instance |
 | Offer accept | 200, `rider_id` set, open offers empty after accept |
 | SSE `/api/orders/{id}/track` over Cloudflare/Render | 200 `text/event-stream`, `snapshot` → `location` + `eta` → `status` → stream closes on `DELIVERED` |
-| `POST /api/support/ask` | 200 grounded answer (`source: "fallback"` — no `GEMINI_API_KEY` set on Render); `tools_used`: getOrderDetails, calculateETA, getDelayReason, getRiderLocation |
+| `POST /api/support/ask` | 200 answer from **Gemini** (`source: "gemini"`), grounded in tool calls: "Where is my order?" → getOrderDetails + getRiderLocation + calculateETA; "Why is it late?" → getOrderDetails + getDelayReason; "What did I order…" → getOrderDetails |
 | `POST /api/eval/actors` | 200 |
 
 **30/30 checks passed** with the scripted end-to-end smoke test ([scripts/prod-smoke.mjs](scripts/prod-smoke.mjs)), run against the live deployment on the build currently serving traffic:
@@ -439,7 +439,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 | M4 Async dispatch, offers, capacity, races, crash recovery | ✅ | `dispatch/`, `PostgresDispatchQueue`, `DispatchWorker`, concurrency tests |
 | M5 SSE tracking + ETA | ✅ | `tracking/`, `TrackingSseIntegrationTest` |
 | M6 Signed idempotent payment webhook | ✅ | `payment/`, `PaymentWebhookIntegrationTest` |
-| M7 AI support with tool calls + delay classification | ✅ (Gemini path needs a key; fallback is deterministic and grounded) | `support/`, `SupportAndEvalIntegrationTest` |
+| M7 AI support with tool calls + delay classification | ✅ live-verified (`source: "gemini"`, tools called per question; deterministic grounded fallback on failure) | `support/`, `SupportAndEvalIntegrationTest` |
 | Eval hooks | ✅ | `evaluation/` |
 | G1 race integration tests | ✅ | `DispatchConcurrencyIntegrationTest` |
 | G2 simulator (200 orders / 100 riders) | ✅ | `scripts/simulate.mjs`, `LoadSimulationTest` |
@@ -460,7 +460,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 
 * AI coding assistance was used for scaffolding, code generation, test authoring and documentation drafting, under human direction.
 * Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (52 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
-* The Gemini live path could not be executed in the build environment without an API key; only the transport, request/response shape (per Gemini `generateContent` REST spec) and the fallback/error handling are verified by tests. Configure `GEMINI_API_KEY` to enable it.
+* The Gemini live path is verified two ways: `GeminiClientTest` (9 cases) drives the real tool-calling loop against a stub Gemini HTTP server, and the deployed instance answers with `source: "gemini"` plus the exact `tools_used` for real customer questions (key configured on Render, `GEMINI_MODEL=gemini-3.5-flash-lite`; `gemini-2.0-flash` is retired by the API). If Gemini errors or exceeds its 20 s budget the endpoint returns the deterministic grounded fallback (`source: "fallback"`).
 
 ---
 
