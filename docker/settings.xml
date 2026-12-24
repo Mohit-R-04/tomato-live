@@ -1,0 +1,18 @@
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <!--
+    Maven Central (repo.maven.apache.org) intermittently answers 429 Too Many Requests to
+    shared cloud-builder egress IPs (observed on Render's builder). This is Google's
+    official full mirror of Maven Central, served from GCS and not rate-limited the same way.
+    The Dockerfile falls back to default Central on the final attempt.
+  -->
+  <mirrors>
+    <mirror>
+      <id>google-maven-central</id>
+      <name>Google-hosted mirror of Maven Central</name>
+      <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+      <mirrorOf>central</mirrorOf>
+    </mirror>
+  </mirrors>
+</settings>

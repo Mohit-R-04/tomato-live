@@ -405,6 +405,7 @@ node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 
 ### Free-tier limitations (honest notes)
 
+* **Render build network:** Render's shared builders are intermittently rate-limited by Maven Central (HTTP 429), so the Dockerfile points Maven at Google's full Central mirror (`docker/settings.xml`) and retries, falling back to default Central on the last attempt; it also builds in a single pass with `-Dmaven.test.skip=true` so test-scope artifacts are never fetched during an image build.
 * **Render free instances sleep** after ~15 minutes idle; the first request afterwards takes ~30–60 s to cold start. Webhooks/SSE during sleep will fail until it wakes.
 * Free Render has **512 MB RAM**; the Dockerfile defaults to `MaxRAMPercentage=70` and Serial GC so the Spring Boot process fits. Postgres/Redis are external, so only the JVM lives in that 512 MB.
 * **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=10`.
