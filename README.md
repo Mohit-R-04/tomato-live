@@ -405,6 +405,8 @@ Verified against **https://tomato-live-6udm.onrender.com** (not locally):
 | `POST /api/support/ask` | 200 answer from **Gemini** (`source: "gemini"`), grounded in tool calls: "Where is my order?" → getOrderDetails + getRiderLocation + calculateETA; "Why is it late?" → getOrderDetails + getDelayReason; "What did I order…" → getOrderDetails |
 | `POST /api/eval/actors` | 200 |
 
+**Measured latency on the live free instance** (client in India → Cloudflare → Render Singapore 0.1 CPU → Neon Singapore / Upstash Mumbai; medians of repeated calls): `/health` 111 ms · `GET /api/riders/{id}/offers` 109 ms · `GET /api/orders/{id}` 313 ms · `POST /api/orders` 256 ms · `POST /api/riders/{id}/location` ~0.9 s (dominated by the cross-region Redis round trip; the three Redis writes share one pipeline round trip). Dispatch offer observed 0.76–2.8 s after READY across runs on the free CPU (includes the smoke client's 400 ms poll interval).
+
 **30/30 checks passed** with the scripted end-to-end smoke test ([scripts/prod-smoke.mjs](scripts/prod-smoke.mjs)), run against the live deployment on the build currently serving traffic:
 
 ```bash
