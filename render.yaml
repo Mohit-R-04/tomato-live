@@ -27,7 +27,7 @@ services:
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.0-flash
+        value: gemini-3.5-flash-lite
       - key: JAVA_OPTS
         value: "-XX:MaxRAMPercentage=70 -XX:+UseSerialGC -Xss512k"
       - key: DB_POOL_SIZE

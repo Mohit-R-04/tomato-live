@@ -62,7 +62,7 @@ public record TomatoProperties(
     }
 
     public record Gemini(@DefaultValue("") String apiKey,
-                         @DefaultValue("gemini-2.0-flash") String model,
+                         @DefaultValue("gemini-3.5-flash-lite") String model,
                          @DefaultValue("https://generativelanguage.googleapis.com/v1beta") String baseUrl,
                          @DefaultValue("12000") int timeoutMs) {
     }

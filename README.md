@@ -101,7 +101,7 @@ cp .env.example .env        # edit values as needed
 | `PAYMENT_TOLERANCE_SECONDS` | `300` | Allowed clock skew for `t=` |
 | `EVAL_MODE` | `false` | Must be `true` to expose `POST /api/eval/actors` |
 | `GEMINI_API_KEY` | empty | Enables real Gemini answers; empty → grounded fallback |
-| `GEMINI_MODEL` | `gemini-2.0-flash` | Model name |
+| `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Model name |
 | `GEMINI_TIMEOUT_MS` | `12000` | Connect/read timeout |
 | `DISPATCH_OFFER_TTL_SECONDS` | `30` | Offer validity |
 | `DISPATCH_RADIUS_KM` | `5` | Candidate search radius |
