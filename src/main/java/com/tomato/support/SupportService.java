@@ -38,13 +38,19 @@ public class SupportService {
 
     private static final String SYSTEM_PROMPT = """
             You are Tomato Live's customer support assistant for a food delivery service.
-            Rules:
-            1. Always call getOrderDetails before answering anything about an order.
-            2. Use getRiderLocation, calculateETA and getDelayReason when the question needs them.
-            3. Never invent an order status, rider location, ETA or delay reason. Only state facts returned by tools.
-            4. If a tool says information is unavailable, say clearly that it is unavailable.
-            5. ETA is an approximate straight-line estimate, not road routing; describe it as an estimate.
-            6. Answer in 2 to 4 short sentences, plain text, no markdown.
+            You can only learn about an order by calling the backend tools; you have no other source of truth.
+            Tools:
+            - getOrderDetails: status, payment status, rider id, items and timestamps.
+            - getRiderLocation: the assigned rider's latest latitude/longitude, or that it is unavailable.
+            - calculateETA: ETA in seconds, remaining straight-line distance and the estimate method.
+            - getDelayReason: one of RESTAURANT_DELAY, RIDER_UNAVAILABLE, TRAFFIC_DELAY, PAYMENT_DELAY, UNKNOWN plus an explanation.
+            How to answer:
+            1. Always call getOrderDetails first. Then call only the other tools the question needs
+               (for "where is my order?" also getRiderLocation and calculateETA; for "why is it late?" also getDelayReason).
+            2. Never invent an order status, rider location, ETA, distance, item or delay reason. State only what tools returned.
+            3. If a tool reports that something is unavailable (for example no rider assigned yet), say so plainly.
+            4. The ETA is an approximate straight-line estimate, not road routing; call it an estimate.
+            5. Answer the specific question in 2 to 4 short sentences of plain text, no markdown, no emojis.
             """;
 
     private final OrderQueryPort orderPort;
@@ -91,63 +97,100 @@ public class SupportService {
                 new GeminiClient.ToolSpec("calculateETA", "Calculate the current ETA in seconds and remaining distance for an order"),
                 new GeminiClient.ToolSpec("getDelayReason", "Classify why an order is delayed: RESTAURANT_DELAY, RIDER_UNAVAILABLE, TRAFFIC_DELAY, PAYMENT_DELAY or UNKNOWN"));
 
-        String prompt = "Customer question: " + question.trim() + "\nOrder id: " + orderId;
+        String prompt = "Customer question: " + question.trim() + "\nOrder id: " + orderId
+                + "\n(order_id is the only order you may look up)";
 
+        long started = System.nanoTime();
         if (geminiClient.isConfigured()) {
             try {
-                GeminiClient.GeminiResult result = geminiClient.generate(SYSTEM_PROMPT, prompt, specs, this::executeTool);
-                return new SupportAnswer(orderId, result.text(), "gemini", result.toolsUsed(), assessment.reason().name(), Instant.now());
+                // Tools are bound to the authorised order id: the model cannot read another order,
+                // even if the question or the model asks for a different order_id argument.
+                GeminiClient.GeminiResult result = geminiClient.generate(SYSTEM_PROMPT, prompt, specs,
+                        invocation -> executeTool(orderId, invocation));
+                log.info("support.ask order={} source=gemini model={} rounds={} tools={} elapsedMs={}",
+                        orderId, geminiClient.model(), result.rounds(), result.toolsUsed(),
+                        (System.nanoTime() - started) / 1_000_000);
+                return new SupportAnswer(orderId, result.text(), "gemini", result.toolsUsed(),
+                        assessment.reason().name(), Instant.now());
             } catch (GeminiClient.GeminiException ex) {
                 log.warn("Gemini unavailable, using grounded fallback: {}", ex.getMessage());
             }
         }
-        return fallback(order, assessment, orderId);
+        SupportAnswer answer = fallback(order, assessment, orderId, question);
+        log.info("support.ask order={} source=fallback tools={} elapsedMs={}",
+                orderId, answer.toolsUsed(), (System.nanoTime() - started) / 1_000_000);
+        return answer;
     }
 
-    private SupportAnswer fallback(OrderView order, DelayClassifier.Assessment assessment, UUID orderId) {
+    private SupportAnswer fallback(OrderView order, DelayClassifier.Assessment assessment, UUID orderId, String question) {
         List<String> used = new ArrayList<>(List.of("getOrderDetails", "calculateETA", "getDelayReason"));
-        StringBuilder answer = new StringBuilder();
-        answer.append("Order ").append(orderId.toString().substring(0, 8)).append(" is currently ")
-                .append(order.status().name().replace('_', ' ')).append(" (payment ")
-                .append(order.paymentStatus().name().toLowerCase()).append("). ");
+        String q = question == null ? "" : question.toLowerCase();
+        boolean asksWhy = q.contains("why") || q.contains("late") || q.contains("delay") || q.contains("when");
+        boolean asksWhere = q.contains("where") || q.contains("eta") || q.contains("how long") || q.contains("reach") || !asksWhy;
 
+        String statusSentence = "Order " + orderId.toString().substring(0, 8) + " is currently "
+                + order.status().name().replace('_', ' ') + " (payment " + order.paymentStatus().name().toLowerCase() + ").";
+        String progressSentence;
         if (order.riderId() == null) {
-            String etaText = tools.calculateETA(orderId).get("eta_seconds") == null ? "unknown"
-                    : String.valueOf(tools.calculateETA(orderId).get("eta_seconds"));
-            answer.append("No rider has been assigned yet; the approximate ETA is ").append(etaText).append(" seconds. ");
+            Object etaSeconds = tools.calculateETA(orderId).get("eta_seconds");
+            progressSentence = "No rider has been assigned yet; the approximate ETA is " + formatEta(etaSeconds) + ".";
         } else {
             Map<String, Object> location = tools.getRiderLocation(orderId);
             used.add("getRiderLocation");
             if (Boolean.TRUE.equals(location.get("available"))) {
                 Map<String, Object> eta = tools.calculateETA(orderId);
-                answer.append("Your rider is at ").append(location.get("lat")).append(", ").append(location.get("lng"))
-                        .append(", about ").append(eta.get("distance_meters")).append(" m away, with an approximate ETA of ")
-                        .append(eta.get("eta_seconds")).append(" seconds. ");
+                progressSentence = "Your rider is at " + location.get("lat") + ", " + location.get("lng")
+                        + ", about " + eta.get("distance_meters") + " m away, with an approximate ETA of "
+                        + formatEta(eta.get("eta_seconds")) + ".";
             } else {
-                answer.append("A rider is assigned but has not reported a location yet. ");
+                progressSentence = "A rider is assigned but has not reported a location yet.";
             }
         }
-        answer.append("Delay assessment: ").append(assessment.reason().name()).append(" — ").append(assessment.explanation());
-        return new SupportAnswer(orderId, answer.toString().trim(), "fallback", used, assessment.reason().name(), Instant.now());
+        String delaySentence = "Delay assessment: " + assessment.reason().name() + " — " + assessment.explanation();
+
+        String text = asksWhy && !asksWhere
+                ? delaySentence + " " + statusSentence + " " + progressSentence
+                : statusSentence + " " + progressSentence + " " + delaySentence;
+        return new SupportAnswer(orderId, text.trim(), "fallback", used, assessment.reason().name(), Instant.now());
     }
 
-    private Map<String, Object> executeTool(GeminiClient.ToolInvocation invocation) {
-        UUID targetOrder;
-        Object rawOrderId = invocation.args() == null ? null : invocation.args().get("order_id");
-        if (rawOrderId == null) {
-            throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "MISSING_ORDER_ID", "order_id argument is required");
+    private static String formatEta(Object etaSeconds) {
+        if (etaSeconds == null) {
+            return "unknown";
         }
-        try {
-            targetOrder = UUID.fromString(String.valueOf(rawOrderId));
-        } catch (IllegalArgumentException ex) {
-            throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "INVALID_ORDER_ID", "order_id must be a UUID");
+        long seconds = ((Number) etaSeconds).longValue();
+        if (seconds < 60) {
+            return seconds + " seconds";
+        }
+        long minutes = Math.round(seconds / 60.0);
+        return "about " + minutes + " minutes (" + seconds + " seconds)";
+    }
+
+    /**
+     * Executes a model-requested tool against the order this request is authorised for.
+     * Any order_id argument supplied by the model is validated but never trusted: the tool
+     * always reads {@code authorisedOrderId}, so one conversation cannot reach another order.
+     */
+    private Map<String, Object> executeTool(UUID authorisedOrderId, GeminiClient.ToolInvocation invocation) {
+        Object rawOrderId = invocation.args() == null ? null : invocation.args().get("order_id");
+        if (rawOrderId != null) {
+            try {
+                UUID requested = UUID.fromString(String.valueOf(rawOrderId));
+                if (!requested.equals(authorisedOrderId)) {
+                    log.warn("model requested order {} but this request is authorised for {}; using the authorised order",
+                            requested, authorisedOrderId);
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Non-UUID argument: still serve the authorised order.
+            }
         }
         return switch (invocation.name()) {
-            case "getOrderDetails" -> tools.getOrderDetails(targetOrder);
-            case "getRiderLocation" -> tools.getRiderLocation(targetOrder);
-            case "calculateETA" -> tools.calculateETA(targetOrder);
-            case "getDelayReason" -> tools.getDelayReason(targetOrder);
-            default -> throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "UNKNOWN_TOOL", "Unknown tool " + invocation.name());
+            case "getOrderDetails" -> tools.getOrderDetails(authorisedOrderId);
+            case "getRiderLocation" -> tools.getRiderLocation(authorisedOrderId);
+            case "calculateETA" -> tools.calculateETA(authorisedOrderId);
+            case "getDelayReason" -> tools.getDelayReason(authorisedOrderId);
+            default -> throw new ApiException(org.springframework.http.HttpStatus.BAD_REQUEST, "UNKNOWN_TOOL",
+                    "Unknown tool " + invocation.name());
         };
     }
 
@@ -171,12 +214,4 @@ public class SupportService {
         }
     }
 
-    @SuppressWarnings("unused")
-    private static Map<String, Object> payload(Object... keyValues) {
-        Map<String, Object> map = new LinkedHashMap<>();
-        for (int i = 0; i + 1 < keyValues.length; i += 2) {
-            map.put(String.valueOf(keyValues[i]), keyValues[i + 1]);
-        }
-        return map;
-    }
 }

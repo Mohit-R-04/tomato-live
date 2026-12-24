@@ -64,7 +64,8 @@ public record TomatoProperties(
     public record Gemini(@DefaultValue("") String apiKey,
                          @DefaultValue("gemini-3.5-flash-lite") String model,
                          @DefaultValue("https://generativelanguage.googleapis.com/v1beta") String baseUrl,
-                         @DefaultValue("12000") int timeoutMs) {
+                         @DefaultValue("12000") int timeoutMs,
+                         @DefaultValue("20000") int totalTimeoutMs) {
     }
 
     public record Cors(@DefaultValue("*") List<String> allowedOrigins) {
