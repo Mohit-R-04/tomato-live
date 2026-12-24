@@ -187,6 +187,8 @@ sequenceDiagram
     Rest->>API: POST /api/orders/{id}/status {READY}
     API->>PG: BEGIN; lock order row; set READY; INSERT dispatch_jobs ... ON CONFLICT DO NOTHING; outbox ORDER_STATUS_CHANGED; COMMIT
     Note over API,PG: HTTP request returns immediately. No matching in the request thread.
+    API--)W: afterCommit DispatchWakeupEvent → immediate poll (executor thread, coalesced)
+    Note over W: the 100 ms scheduled poll stays as the safety net (crash recovery, other instances)
 
     loop every 40–100 ms
         W->>PG: UPDATE dispatch_jobs SET RUNNING ... WHERE id IN (SELECT ... WHERE QUEUED AND run_after <= now() FOR UPDATE SKIP LOCKED LIMIT 16) RETURNING id
@@ -364,14 +366,28 @@ Accept takes the offer first, then the order. Offer creation takes the rider fir
 ### 9.3 Why not in-memory locks
 `synchronized`, `ReentrantLock` and `ConcurrentHashMap` locks only coordinate threads inside one JVM. The invariants above live in PostgreSQL so they hold with many worker threads, many application instances, and a manual SQL client all acting at once.
 
-### 9.4 Location write scalability (50k orders/day)
+### 9.4 Latency path (what happens between READY and an offer)
+
+| Step | Mechanism | Cost |
+|---|---|---|
+| READY commit → worker wake-up | `AfterCommit` publishes `DispatchWakeupEvent`; `DispatchWorker` schedules a coalesced `poll()` on the dispatch executor (never on the HTTP thread). The 100 ms `@Scheduled` poll is only a safety net. | ~1–5 ms |
+| Claim + candidate scan | `FOR UPDATE SKIP LOCKED` claim, `GEOSEARCH`, heartbeat `ZSCORE`s, one restaurant read | a few ms |
+| Reserve + offer | one short transaction: rider row lock, count ACTIVE reservations, insert reservation + offer, park job, outbox row | a few ms |
+| Decline / expiry → next rider | `requeue` + `DispatchWakeupEvent` after commit → next candidate is tried immediately instead of on the next tick | ~1–5 ms |
+| Rider ping | `GEOADD` + `ZADD` + snapshot-slot `SET NX EX` in **one Redis pipeline** (one round trip instead of three); throttled single-statement `INSERT … ON CONFLICT` snapshot | 1 Redis RTT |
+| Rider offers poll | one SQL statement proves ownership and returns open offers (`findOpenOffersForOwner`) | 1 SQL |
+| Lookups across offer/reservation/assignment history | Flyway `V2__hot_path_indexes.sql` adds full indexes on `order_id` columns | index scan |
+
+Measured in the 2× simulation (200 riders / 600 orders / 120 s): **READY → first offer row P50 28 ms · P95 118 ms · P99 398 ms**; READY → rider accepted P50 278 ms · P95 607 ms · P99 781 ms (the remainder is the simulated rider client's offer-poll interval, 250–650 ms).
+
+### 9.5 Location write scalability (50k orders/day)
 * Each ping = `GEOADD` + `ZADD` in Redis → O(log N), measured in microseconds. 200 active riders × 1 ping / 5 s ≈ 40 writes/s.
 * The durable `rider_locations` snapshot is throttled per rider via `SET NX EX 30` → at most one row write per rider per 30 s (≈ 7 writes/s instead of 40).
 * Offline detection is one `ZRANGEBYSCORE` over heartbeat scores every 5 s (≤ 200 ids), removing stale members from the GEO set and the ZSET — no table scans.
 * Nearest-rider lookup is a single `GEOSEARCH … BYRADIUS ASC WITHDIST WITHCOORD` returning ≤ 50 candidates.
 * `orders` is indexed on `(customer_id, created_at)`, `(restaurant_id, status)`, `(rider_id, status)`; `rider_reservations` has a partial index on ACTIVE rows; `rider_offers` on `(rider_id, status)` and pending expiry.
 
-### 9.5 The three walkthrough questions
+### 9.6 The three walkthrough questions
 1. **How do you prevent double assignment?** Only one PENDING offer per order exists (partial unique index). Only the accepting path creates an `assignment`, under a row lock on the offer, and a second ACTIVE assignment for the same order is rejected by a unique index; `assignRider` also refuses when `rider_id` is already set while holding the order row lock.
 2. **What happens when a rider accepts after the timeout?** The accept transaction locks the offer, compares `expires_at` with the database clock, sees it is past. If the expiry sweeper hasn't run yet, the accept itself commits the expiry (offer → EXPIRED, reservation → RELEASED, job → QUEUED), then returns `409 OFFER_EXPIRED`. The reservation is already free and the order moves to the next rider.
 3. **How do location writes scale?** Redis-only hot path (GEOADD + ZADD per ping), throttled Postgres snapshot, offline detection without scans, nearest-rider query as a single GEOSEARCH.

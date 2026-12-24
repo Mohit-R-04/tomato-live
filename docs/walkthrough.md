@@ -33,6 +33,9 @@ Walk the sequence diagram (ARCHITECTURE.md §5):
 
 1. **READY → job, atomically.** `DispatchService.enqueueForReadyOrder` inserts `dispatch_jobs … ON CONFLICT DO NOTHING`
    in the READY transaction. HTTP returns immediately; nothing matches riders in the request thread.
+   After the commit an `afterCommit` hook publishes `DispatchWakeupEvent`; the worker schedules an immediate
+   poll on its executor (never the HTTP thread), so the offer exists ~28 ms (P50) after READY instead of
+   waiting for the 100 ms poll tick — the scheduled poll stays as the safety net.
 2. **Queue = Postgres + `FOR UPDATE SKIP LOCKED`.** `DispatchWorker` polls every 100 ms, claims a batch with
    `status='RUNNING', locked_until = now()+15s, attempts+1`, and runs them on a bounded pool. A dead
    worker's lease expires and the next poll steals the job. `attempts ≥ 30` → `FAILED` + `DISPATCH_FAILED` event.

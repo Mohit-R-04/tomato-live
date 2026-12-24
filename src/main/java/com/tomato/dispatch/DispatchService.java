@@ -1,9 +1,11 @@
 package com.tomato.dispatch;
 
+import com.tomato.common.util.AfterCommit;
 import com.tomato.infrastructure.outbox.OutboxService;
 import com.tomato.infrastructure.queue.PostgresDispatchQueue;
 import com.tomato.order.DispatchPort;
 import com.tomato.order.OrderQueryPort;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
@@ -29,10 +31,12 @@ public class DispatchService implements DispatchPort {
     private final AssignmentRepository assignmentRepository;
     private final OrderQueryPort orderPort;
     private final OutboxService outboxService;
+    private final ApplicationEventPublisher events;
 
     public DispatchService(PostgresDispatchQueue queue, RiderOfferRepository offerRepository,
                            RiderReservationRepository reservationRepository, AssignmentRepository assignmentRepository,
-                           OrderQueryPort orderPort, OutboxService outboxService) {
+                           OrderQueryPort orderPort, OutboxService outboxService, ApplicationEventPublisher events) {
+        this.events = events;
         this.queue = queue;
         this.offerRepository = offerRepository;
         this.reservationRepository = reservationRepository;
@@ -46,6 +50,8 @@ public class DispatchService implements DispatchPort {
     public void enqueueForReadyOrder(UUID orderId) {
         // Same transaction as the READY transition: either both the status and the job exist, or neither.
         queue.enqueue(orderId);
+        // After commit, wake the worker immediately (the poll tick remains the safety net).
+        AfterCommit.run(() -> events.publishEvent(new DispatchWakeupEvent()));
     }
 
     @Override

@@ -89,10 +89,11 @@ public class RiderService {
             riderRepository.markOnline(riderId, nowOffset);
         }
 
-        locationStore.recordPing(riderId, lat, lng, now.toEpochMilli());
-
+        // One pipelined Redis round trip records the position, the heartbeat and (when due)
+        // claims the durable-snapshot slot; only then is the throttled Postgres upsert written.
         long snapshotIntervalSeconds = Math.max(1, properties.rider().locationSnapshotIntervalSeconds());
-        if (locationStore.tryAcquireSnapshotSlot(riderId, Duration.ofSeconds(snapshotIntervalSeconds))) {
+        if (locationStore.recordPingAndClaimSnapshotSlot(riderId, lat, lng, now.toEpochMilli(),
+                Duration.ofSeconds(snapshotIntervalSeconds))) {
             riderLocationRepository.upsert(riderId, lat, lng);
         }
         events.publishEvent(new RiderMovedEvent(riderId, lat, lng, now));

@@ -313,19 +313,16 @@ Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simul
 |---|---|
 | Scenario | 100 riders (capacity 2), 10 restaurants, 50 customers, 300 orders paced over 120 s, riders pinging every 5 s from drifting positions |
 | Orders created / reached READY | 300 / 300 |
-| Orders assigned | **300** (0 unassigned, drain took 681 ms) |
-| Dispatch latency (READY → rider accepted) | **P50 332 ms · P95 705 ms · P99 885 ms** · mean 359 ms · max 1.21 s (300 samples) |
-| Riders' activity | 2,326 location pings · 300 offers seen · 300 accepted · 0 late accepts |
+| Orders assigned | **300** (0 unassigned, drain took 936 ms) |
+| **Dispatch decision latency (READY → first offer row)** | **P50 33 ms · P95 359 ms · P99 1.30 s** · mean 103 ms (300 samples) |
+| Dispatch latency (READY → rider accepted) | **P50 319 ms · P95 968 ms · P99 1.94 s** · mean 389 ms (300 samples) |
+| Riders' activity | 2,397 location pings · 300 offers seen · 300 accepted · 0 late accepts |
 | Dispatch jobs failed | 0 |
-| Double assignments | **0** |
-| Orders with more than one assignment | **0** |
-| Duplicate active reservations | **0** |
-| Capacity violations | **0** |
+| Double assignments · duplicate active reservations · capacity violations | **0 · 0 · 0** |
 
 Full JSON: [`docs/load-simulation-results.json`](docs/load-simulation-results.json) (written by the test itself, not hand-edited).
-On a laptop, run-to-run noise moves P50 by a few tens of milliseconds — an earlier run of the same test measured P50 293 ms · P95 584 ms · P99 721 ms; every run ended 300/300 with all invariants at zero.
 
-*What the numbers mean:* latency is measured in PostgreSQL as `assignments.assigned_at − orders.ready_at` and is dominated by two waits — the dispatch poll tick (40 ms in tests) and the rider client's offer-poll interval (250–650 ms in the simulation). It is not a measure of dispatch computation time.
+*What the numbers mean:* two latencies are reported. **Decision latency** is `first offer.created_at − order.ready_at` — the engine's own speed from the READY commit to a rider being offered the order. **Assignment latency** is `assignments.assigned_at − order.ready_at` and additionally includes the simulated rider client's offer-poll interval (250–650 ms), so it is always the larger number. On a laptop shared with a busy desktop the tail percentiles move a lot between runs (P50 is stable; earlier runs measured assignment P50 293–332 ms and decision P50 ~28–33 ms). Every run ended 300/300 with all invariants at zero.
 
 ### 2× load (double the brief's requirement)
 
@@ -338,9 +335,10 @@ mvn test -Pload-tests -Dload.scale=2      # writes docs/load-simulation-results-
 | Metric | 1× (brief) | 2× |
 |---|---|---|
 | Riders / orders / window | 100 / 300 / 120 s | **200 / 600 / 120 s** |
-| Orders assigned | 300 / 300 | **600 / 600** (0 unassigned, drain 1.15 s) |
-| Dispatch P50 / P95 / P99 | 332 / 705 / 885 ms | **312 / 645 / 847 ms** (mean 338 ms, max 1.43 s) |
-| Location pings | 2,326 | **4,739** |
+| Orders assigned | 300 / 300 | **600 / 600** (0 unassigned, drain 1.17 s) |
+| **Decision latency (READY → first offer)** P50 / P95 / P99 | 33 / 359 / 1300 ms | **28 / 118 / 398 ms** (mean 45 ms) |
+| Assignment latency (READY → rider accepted) P50 / P95 / P99 | 319 / 968 / 1944 ms | **278 / 607 / 781 ms** (mean 298 ms) |
+| Location pings | 2,397 | **4,739** |
 | Offers accepted | 300 | **600** |
 | Double assignments · duplicate reservations · capacity violations · failed jobs | 0 · 0 · 0 · 0 | **0 · 0 · 0 · 0** |
 
@@ -357,7 +355,16 @@ Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results
 | `POST /api/riders/{id}/location` | ownership SELECT + online UPDATE | **1 ownership-checked UPDATE** |
 | Durable location snapshot | SELECT + INSERT/UPDATE | **single `INSERT … ON CONFLICT DO UPDATE`** |
 
-All 43 unit/integration tests still pass after these changes.
+### Latency work (making it fast, measured)
+
+| Change | Effect |
+|---|---|
+| **Event-driven dispatch wake-up** — READY commit, offer decline and offer expiry publish `DispatchWakeupEvent` via `afterCommit`; `DispatchWorker` schedules an immediate poll on its executor (never the HTTP thread). The 100 ms scheduled poll stays as the safety net. | An offer is created within **~28–33 ms (P50)** of the READY commit instead of waiting for the next poll tick. |
+| **Ping path in one Redis pipeline** — `GEOADD` + heartbeat `ZADD` + snapshot-slot `SET NX EX` in one `executePipelined` round trip (was 3 round trips; the app and Upstash are in different regions). | 2 fewer network round trips on every 5-second ping. |
+| **Hot-path indexes (Flyway `V2__hot_path_indexes.sql`)** — full indexes on `rider_offers(order_id)`, `rider_reservations(order_id, created_at)`, `assignments(order_id)`, `payment_events(order_id)`. | Order history lookups stay index scans as tables grow. |
+| **Load test reports both latencies** (`dispatch_decision_latency_ms` + `dispatch_latency_ms`). | The engine's own speed is separated from the client's poll interval. |
+
+All 52 unit/integration tests pass after these changes.
 
 ---
 

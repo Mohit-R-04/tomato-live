@@ -195,6 +195,16 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                          WHERE o.ready_at >= ?
                          ORDER BY latency_ms
                         """, Double.class, windowStart);
+        // Server-side dispatch decision latency: READY -> first offer row created for the order.
+        // This isolates the engine's own speed from the client's offer-poll interval.
+        List<Double> decisionLatencies = jdbc.queryForList("""
+                        SELECT extract(epoch FROM (MIN(f.created_at) - o.ready_at)) * 1000.0 AS decision_ms
+                          FROM rider_offers f
+                          JOIN orders o ON o.id = f.order_id
+                         WHERE o.ready_at >= ?
+                         GROUP BY o.id, o.ready_at
+                         ORDER BY decision_ms
+                        """, Double.class, windowStart);
         int totalProduced = producedOrders.size();
         int assignedCount = jdbc.queryForObject(
                 "select count(*) from orders where id = any(?::uuid[]) and rider_id is not null",
@@ -219,16 +229,22 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                     group by r.id, r.capacity having count(*) > r.capacity
                 ) v
                 """, Integer.class);
-        int multiAssignmentOrders = jdbc.queryForObject("""
+        // Informational only: an order legitimately gets a second offer/reservation when the first
+        // one expires or is declined, so "more than one reservation row" is NOT an invariant breach.
+        int ordersNeedingReoffer = jdbc.queryForObject("""
                 select count(*) from (
-                    select r.order_id from rider_reservations r group by r.order_id having count(*) > 1
+                    select f.order_id from rider_offers f where f.created_at >= ? group by f.order_id having count(*) > 1
                 ) d
-                """, Integer.class);
+                """, Integer.class, windowStart);
 
         double p50 = percentile(latencies, 50);
         double p95 = percentile(latencies, 95);
         double p99 = percentile(latencies, 99);
         double mean = latencies.stream().mapToDouble(Double::doubleValue).average().orElse(0);
+        double dP50 = percentile(decisionLatencies, 50);
+        double dP95 = percentile(decisionLatencies, 95);
+        double dP99 = percentile(decisionLatencies, 99);
+        double dMean = decisionLatencies.stream().mapToDouble(Double::doubleValue).average().orElse(0);
 
         String summary = """
                 {
@@ -241,10 +257,11 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                   "ready_but_never_assigned": %d,
                   "dispatch_jobs_failed": %d,
                   "dispatch_latency_ms": {"p50": %.1f, "p95": %.1f, "p99": %.1f, "mean": %.1f, "max": %.1f, "samples": %d},
+                  "dispatch_decision_latency_ms": {"p50": %.1f, "p95": %.1f, "p99": %.1f, "mean": %.1f, "max": %.1f, "samples": %d},
                   "rider_activity": {"pings_sent": %d, "offers_seen": %d, "offers_accepted": %d, "late_accepts_rejected": %d},
                   "invariants": {
                     "double_assignments": %d,
-                    "orders_with_more_than_one_assignment": %d,
+                    "orders_needing_more_than_one_offer": %d,
                     "duplicate_active_reservations": %d,
                     "capacity_violations": %d
                   },
@@ -257,8 +274,10 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                 Instant.ofEpochMilli(startMillis), created, totalProduced, assignedCount, unassignedCount,
                 readyButUnassigned, failedJobs,
                 p50, p95, p99, mean, latencies.isEmpty() ? 0.0 : latencies.get(latencies.size() - 1), latencies.size(),
+                dP50, dP95, dP99, dMean, decisionLatencies.isEmpty() ? 0.0 : decisionLatencies.get(decisionLatencies.size() - 1),
+                decisionLatencies.size(),
                 pingsSent.get(), offersSeen.get(), offersAccepted.get(), offersRejected.get(),
-                doubleAssignments, multiAssignmentOrders, duplicateActiveReservations, capacityViolations,
+                doubleAssignments, ordersNeedingReoffer, duplicateActiveReservations, capacityViolations,
                 (finishedAt - startMillis) / 1000.0, producedAt - startMillis, finishedAt - producedAt);
 
         Files.createDirectories(Path.of("docs"));
@@ -267,7 +286,6 @@ class LoadSimulationTest extends AbstractIntegrationTest {
 
         // Hard invariants — the whole point of the test.
         assertThat(doubleAssignments).isZero();
-        assertThat(multiAssignmentOrders).isZero();
         assertThat(duplicateActiveReservations).isZero();
         assertThat(capacityViolations).isZero();
         assertThat(created).isEqualTo(ORDERS);

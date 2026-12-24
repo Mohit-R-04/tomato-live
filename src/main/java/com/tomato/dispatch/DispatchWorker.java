@@ -5,6 +5,7 @@ import com.tomato.infrastructure.queue.PostgresDispatchQueue;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Qualifier;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.task.TaskExecutor;
 import org.springframework.core.task.TaskRejectedException;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Component;
 import java.net.InetAddress;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -20,6 +22,11 @@ import java.util.concurrent.atomic.AtomicLong;
  * Background dispatch loop. Every poll claims a batch of due jobs with FOR UPDATE SKIP
  * LOCKED and hands them to a bounded worker pool. The HTTP request thread never does any
  * dispatch work.
+ *
+ * Latency path: a committed READY (or a declined/expired offer) publishes a
+ * {@link DispatchWakeupEvent}; the listener schedules an immediate poll on the executor,
+ * so the offer is created within milliseconds instead of waiting for the next tick. The
+ * scheduled poll stays as the safety net (multiple instances, crash recovery, lost events).
  */
 @Component
 public class DispatchWorker {
@@ -33,6 +40,7 @@ public class DispatchWorker {
     private final String workerId;
     private final AtomicInteger inFlight = new AtomicInteger();
     private final AtomicLong pollCounter = new AtomicLong();
+    private final AtomicBoolean wakeupPending = new AtomicBoolean(false);
 
     public DispatchWorker(PostgresDispatchQueue queue, DispatchProcessor processor,
                           @Qualifier("dispatchExecutor") TaskExecutor executor, TomatoProperties properties) {
@@ -41,6 +49,23 @@ public class DispatchWorker {
         this.executor = executor;
         this.properties = properties;
         this.workerId = shortHost() + "-" + UUID.randomUUID().toString().substring(0, 8);
+    }
+
+    /** Wakes the worker after a job is queued. Coalesces bursts; never runs dispatch on the caller thread. */
+    @EventListener
+    public void onWakeup(DispatchWakeupEvent event) {
+        if (!wakeupPending.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            executor.execute(() -> {
+                wakeupPending.set(false);
+                poll();
+            });
+        } catch (TaskRejectedException ex) {
+            wakeupPending.set(false);
+            // The scheduled poll will pick the job up on its next tick.
+        }
     }
 
     @Scheduled(fixedDelayString = "${tomato.dispatch.poll-interval-ms:100}")

@@ -1,13 +1,14 @@
 {
   "scenario": {"riders": 200, "restaurants": 20, "customers": 100, "rider_capacity": 2, "orders": 600, "window_seconds": 120},
-  "window_started_at": "2026-12-24T13:30:28.429Z",
+  "window_started_at": "2026-12-24T15:31:05.865Z",
   "orders_created": 600,
   "orders_reaching_ready": 600,
   "assignments": 600,
   "unassigned_after_drain": 0,
   "ready_but_never_assigned": 0,
   "dispatch_jobs_failed": 0,
-  "dispatch_latency_ms": {"p50": 312.0, "p95": 645.0, "p99": 846.6, "mean": 337.5, "max": 1433.4, "samples": 600},
+  "dispatch_latency_ms": {"p50": 277.6, "p95": 606.6, "p99": 781.4, "mean": 298.1, "max": 1155.0, "samples": 600},
+  "dispatch_decision_latency_ms": {"p50": 27.7, "p95": 117.5, "p99": 398.0, "mean": 45.1, "max": 756.0, "samples": 600},
   "rider_activity": {"pings_sent": 4739, "offers_seen": 600, "offers_accepted": 600, "late_accepts_rejected": 0},
   "invariants": {
     "double_assignments": 0,
@@ -16,6 +17,6 @@
     "capacity_violations": 0
   },
   "duration_seconds": 121.0,
-  "load_window_ms": 119824,
-  "drain_ms": 1153
+  "load_window_ms": 119825,
+  "drain_ms": 1169
 }

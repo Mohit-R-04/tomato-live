@@ -3,6 +3,7 @@ package com.tomato.dispatch;
 import com.tomato.auth.Role;
 import com.tomato.common.exception.ApiException;
 import com.tomato.common.security.AuthPrincipal;
+import com.tomato.common.util.AfterCommit;
 import com.tomato.config.TomatoProperties;
 import com.tomato.infrastructure.outbox.OutboxService;
 import com.tomato.infrastructure.queue.PostgresDispatchQueue;
@@ -16,6 +17,7 @@ import com.tomato.rider.RiderRepository;
 import com.tomato.rider.RiderService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.ConcurrencyFailureException;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
@@ -57,12 +59,15 @@ public class OfferService {
     private final OrderQueryPort orderPort;
     private final TomatoProperties properties;
     private final TransactionTemplate txTemplate;
+    private final ApplicationEventPublisher events;
 
     public OfferService(RiderOfferRepository offerRepository, RiderReservationRepository reservationRepository,
                         AssignmentRepository assignmentRepository, DispatchJobRepository jobRepository,
                         RiderRepository riderRepository, PostgresDispatchQueue queue, OutboxService outboxService,
                         RiderService riderService, RiderLocationStore locationStore, OrderQueryPort orderPort,
-                        TomatoProperties properties, PlatformTransactionManager transactionManager) {
+                        TomatoProperties properties, PlatformTransactionManager transactionManager,
+                        ApplicationEventPublisher events) {
+        this.events = events;
         this.offerRepository = offerRepository;
         this.reservationRepository = reservationRepository;
         this.assignmentRepository = assignmentRepository;
@@ -331,7 +336,11 @@ public class OfferService {
 
     private void requeueJobAfterOffer(UUID orderId, OffsetDateTime now, String reason) {
         jobRepository.findFirstByOrderIdAndStatusInOrderByCreatedAtDesc(orderId, List.of(JobStatus.WAITING_OFFER))
-                .ifPresent(job -> queue.requeue(job.getId(), now, reason));
+                .ifPresent(job -> {
+                    queue.requeue(job.getId(), now, reason);
+                    // Wake the worker as soon as the requeue commits so the next rider is tried immediately.
+                    AfterCommit.run(() -> events.publishEvent(new DispatchWakeupEvent()));
+                });
     }
 
     private static Map<String, Object> payload(Object... keyValues) {

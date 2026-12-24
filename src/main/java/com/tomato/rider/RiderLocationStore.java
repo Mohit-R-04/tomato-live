@@ -7,7 +7,10 @@ import org.springframework.data.geo.Metrics;
 import org.springframework.data.geo.Point;
 import org.springframework.data.redis.connection.RedisGeoCommands.GeoLocation;
 import org.springframework.data.redis.connection.RedisGeoCommands.GeoSearchCommandArgs;
+import org.springframework.data.redis.connection.RedisStringCommands.SetOption;
+import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.types.Expiration;
 import org.springframework.data.redis.domain.geo.GeoReference;
 import org.springframework.data.redis.domain.geo.RadiusShape;
 import org.springframework.stereotype.Component;
@@ -31,6 +34,7 @@ public class RiderLocationStore {
 
     static final String GEO_KEY = "tomato:rider:geo";
     static final String HEARTBEAT_KEY = "tomato:rider:heartbeat";
+    static final String SNAPSHOT_SLOT_PREFIX = "tomato:rider:snapshot:";
 
     private final StringRedisTemplate redis;
 
@@ -41,6 +45,29 @@ public class RiderLocationStore {
     public void recordPing(UUID riderId, double lat, double lng, long epochMillis) {
         redis.opsForGeo().add(GEO_KEY, new Point(lng, lat), riderId.toString());
         redis.opsForZSet().add(HEARTBEAT_KEY, riderId.toString(), epochMillis);
+    }
+
+    /**
+     * Hot path for location pings: GEOADD + heartbeat ZADD + snapshot-slot SET NX in ONE
+     * pipelined round trip (one network latency instead of three — the difference is
+     * significant when the app and Redis are in different regions).
+     *
+     * @return true when this ping should also write the durable snapshot row
+     */
+    public boolean recordPingAndClaimSnapshotSlot(UUID riderId, double lat, double lng, long epochMillis, Duration snapshotInterval) {
+        byte[] geoKey = GEO_KEY.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] heartbeatKey = HEARTBEAT_KEY.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] slotKey = (SNAPSHOT_SLOT_PREFIX + riderId).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] member = riderId.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] value = "1".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        List<Object> results = redis.executePipelined((RedisCallback<Object>) connection -> {
+            connection.geoCommands().geoAdd(geoKey, new Point(lng, lat), member);
+            connection.zSetCommands().zAdd(heartbeatKey, epochMillis, member);
+            connection.stringCommands().set(slotKey, value, Expiration.seconds(Math.max(1L, snapshotInterval.toSeconds())),
+                    SetOption.ifAbsent());
+            return null;
+        });
+        return results != null && results.size() >= 3 && results.get(2) != null;
     }
 
     /**
@@ -99,7 +126,7 @@ public class RiderLocationStore {
 
     /** Best-effort per-rider throttle so the durable snapshot is written at most once per interval. */
     public boolean tryAcquireSnapshotSlot(UUID riderId, Duration interval) {
-        Boolean acquired = redis.opsForValue().setIfAbsent("tomato:rider:snapshot:" + riderId, "1", interval);
+        Boolean acquired = redis.opsForValue().setIfAbsent(SNAPSHOT_SLOT_PREFIX + riderId, "1", interval);
         return Boolean.TRUE.equals(acquired);
     }
 }
