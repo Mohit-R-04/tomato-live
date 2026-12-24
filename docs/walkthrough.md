@@ -103,11 +103,13 @@ and location ping) to one statement each — worth mentioning as evidence of loa
   the model as `{error: …}` so it says "unavailable" instead of inventing. No key / any failure → the
   deterministic answer assembled from the same four tools (`source: "fallback"`). The response always carries
   `tools_used`, so grounding is auditable.
+* Hardening worth naming: tool calls are **bound to the authorised order** (a model-supplied `order_id` pointing elsewhere is ignored, never queried); 12 s per-call timeouts plus a **20 s total budget** across tool rounds; **one retry on 429/5xx**; model turns are echoed back verbatim so Gemini 3 `thoughtSignature` survives multi-turn function calling; the deterministic fallback is question-aware ("why is it late?" leads with the delay reason, "where is my order?" leads with status + rider + ETA).
+* `GeminiClientTest` drives the real loop against a stub Gemini HTTP server and asserts the exact request contract; live answers on the deployment come back `source: "gemini"` with `tools_used` listed in the response.
 * Important honesty point: the classifier is not an LLM; it is testable rules so ops gets stable labels.
 
 ## 18:00 – 20:00  Results, limits, what I would do next
 
-* `mvn test` → 43/43 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
+* `mvn test` → 52/52 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
   script `scripts/prod-smoke.mjs` against the live Render URL.
 * Honest limits: ETA is straight-line; SSE hub is in-process (multi-instance needs shared pub/sub);
   free-tier cold starts; bonus (batching, surge, rate limiting) deliberately not built; Gemini path needs a key.

@@ -36,7 +36,7 @@ presence. See [ARCHITECTURE.md](ARCHITECTURE.md) for diagrams and the full desig
 | **Dispatch (M4)** | READY inserts a `dispatch_jobs` row in the same transaction; `FOR UPDATE SKIP LOCKED` workers claim jobs; nearest-first candidate scan; atomic capacity reservation (`SELECT … FOR UPDATE` + trigger); 30 s offers; accept, decline, expiry; reservation released and next rider tried; lease-based crash recovery. Zero double assignments under load (proven by tests). |
 | **Tracking (M5)** | `GET /api/orders/{id}/track` SSE: immediate snapshot, `status`, `location`, `eta` events with event ids, heartbeats, ownership check, cleanup on disconnect/terminal state, ETA recomputed on every ping from real rider positions. |
 | **Payments (M6)** | `POST /api/payments/webhook`: HMAC-SHA256 over `t.rawBody`, constant-time compare, timestamp tolerance 300 s, replay-safe via `payment_events` PK, amount and order validation, idempotent settlement. |
-| **AI support (M7)** | `POST /api/support/ask` with Gemini function calling over four backend tools (`getOrderDetails`, `getRiderLocation`, `calculateETA`, `getDelayReason`), deterministic delay classification (`RESTAURANT_DELAY`, `RIDER_UNAVAILABLE`, `TRAFFIC_DELAY`, `PAYMENT_DELAY`, `UNKNOWN`), timeouts and a grounded deterministic fallback when no key is configured. |
+| **AI support (M7)** | `POST /api/support/ask` with Gemini function calling (`gemini-3.5-flash-lite`) over four backend tools (`getOrderDetails`, `getRiderLocation`, `calculateETA`, `getDelayReason`). The model must call tools before answering; its tool calls are **bound to the order the caller is authorised for** (a different `order_id` argument is ignored, never queried). 12 s per-call timeouts + 20 s total budget, one retry on 429/5xx, model turns echoed verbatim (keeps `thoughtSignature`), deterministic rule-based delay classification (`RESTAURANT_DELAY`, `RIDER_UNAVAILABLE`, `TRAFFIC_DELAY`, `PAYMENT_DELAY`, `UNKNOWN`), and a question-aware deterministic fallback assembled from the same tools when the key is missing or Gemini fails. Live-verified on the deployment: `source: "gemini"` answers to "Where is my order?", "Why is it late?", "What items did I order…". |
 | **Eval hooks** | `POST /api/eval/actors` (creates real users/profiles + live rider pings, returns ids + JWTs), `GET /api/riders/{id}/offers` — exact response shapes, gated by `EVAL_MODE=true`. |
 | **Engineering** | Flyway migrations, constraint-backed invariants, Testcontainers integration tests, transaction outbox, structured logs with correlation ids, OpenAPI docs, Dockerfile, Render/Neon/Upstash config. |
 
@@ -277,7 +277,7 @@ curl -s -N $BASE/api/orders/$ORDER_ID/track -H "Authorization: Bearer $CUST_TOKE
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 
-mvn test                 # 43 unit + integration tests (Testcontainers: Postgres + Redis)
+mvn test                 # 52 unit + integration tests (Testcontainers: Postgres + Redis)
 mvn test -Pload-tests                        # 1×: 100 riders / 300 orders / 2 minutes (~3 min)
 mvn test -Pload-tests -Dload.scale=2         # 2×: 200 riders / 600 orders / 2 minutes
 # any dimension overridable: -Dload.riders=… -Dload.orders=… -Dload.duration-seconds=… -Dload.capacity=…
@@ -297,6 +297,7 @@ node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 | `WebhookSignatureVerifierTest` | unit | valid, tampered, wrong secret, stale timestamp, malformed header, multi-v1 |
 | `EtaCalculatorTest` | unit | haversine distance, ETA formula, floor, linearity |
 | `DelayClassifierTest` | unit | every delay reason and its boundaries |
+| `GeminiClientTest` | unit | tool-calling loop against a stub Gemini HTTP server: exact request contract (tool declarations, verbatim model turn with `thoughtSignature`, `functionResponse` with the tool result), tool failure returned to the model as `{error}`, one retry on 503, 404 not retried, missing parts, total time budget, unconfigured key |
 | `OrderLifecycleIntegrationTest` | integration | register/login, idempotent create + key reuse, payment gate, role/ownership checks, full PLACED→DELIVERED through the queue, cancellation rules, validation envelope, admin access |
 | `PaymentWebhookIntegrationTest` | integration | forged/tampered/stale signatures, exact replay, second event id, amount mismatch, unknown order, unknown type, malformed body |
 | `DispatchConcurrencyIntegrationTest` | integration | capacity 1 never gets two orders, 8 concurrent accepts → one assignment, pickup/delivery frees capacity, **late accept after expiry → 409 + reservation released + job re-queued**, decline moves to next nearest, raw SQL attempts to violate each DB constraint are rejected |
@@ -458,7 +459,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 **While building this project**
 
 * AI coding assistance was used for scaffolding, code generation, test authoring and documentation drafting, under human direction.
-* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (43 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
+* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (52 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
 * The Gemini live path could not be executed in the build environment without an API key; only the transport, request/response shape (per Gemini `generateContent` REST spec) and the fallback/error handling are verified by tests. Configure `GEMINI_API_KEY` to enable it.
 
 ---
