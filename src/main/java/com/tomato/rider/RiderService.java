@@ -77,21 +77,23 @@ public class RiderService {
      */
     @Transactional
     public void updateLocation(UUID riderId, double lat, double lng, AuthPrincipal principal) {
-        requireAccessible(riderId, principal);
         Instant now = Instant.now();
         OffsetDateTime nowOffset = OffsetDateTime.now(ZoneOffset.UTC);
 
+        if (principal.role() == Role.ADMIN) {
+            requireAccessible(riderId, principal);
+            riderRepository.markOnline(riderId, nowOffset);
+        } else if (riderRepository.markOnlineOwned(riderId, principal.userId(), nowOffset) == 0) {
+            // Not the owner (or rider does not exist): requireAccessible throws the precise 403 / 404.
+            requireAccessible(riderId, principal);
+            riderRepository.markOnline(riderId, nowOffset);
+        }
+
         locationStore.recordPing(riderId, lat, lng, now.toEpochMilli());
-        riderRepository.markOnline(riderId, nowOffset);
 
         long snapshotIntervalSeconds = Math.max(1, properties.rider().locationSnapshotIntervalSeconds());
         if (locationStore.tryAcquireSnapshotSlot(riderId, Duration.ofSeconds(snapshotIntervalSeconds))) {
-            RiderLocation snapshot = riderLocationRepository.findById(riderId).orElseGet(RiderLocation::new);
-            snapshot.setRiderId(riderId);
-            snapshot.setLat(lat);
-            snapshot.setLng(lng);
-            snapshot.setUpdatedAt(nowOffset);
-            riderLocationRepository.save(snapshot);
+            riderLocationRepository.upsert(riderId, lat, lng);
         }
         events.publishEvent(new RiderMovedEvent(riderId, lat, lng, now));
     }

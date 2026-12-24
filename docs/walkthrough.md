@@ -66,6 +66,12 @@ raw-SQL constraint attacks) and the load simulation — 100 riders, 300 orders, 
 **300/300 assigned, P50 293 ms, P95 584 ms, P99 721 ms, 0 double assignments, 0 duplicate reservations,
 0 capacity violations, 0 failed jobs** (`docs/load-simulation-results.json`).
 
+*Double-load headroom:* the same simulation at **2× (200 riders, 600 orders, 120 s)**:
+**600/600 assigned, P50 312 ms, P95 645 ms, P99 847 ms, 0 double assignments, 0 duplicate reservations,
+0 capacity violations, 0 failed jobs** (`docs/load-simulation-results-2x.json`). The first 2× run saturated the
+10-connection pool; the fix was pool 25 + Tomcat 300 threads + collapsing the two hottest queries (offers poll
+and location ping) to one statement each — worth mentioning as evidence of load-driven tuning rather than guessing.
+
 ## 11:00 – 14:00  Live tracking and ETA
 
 * `GET /api/orders/{id}/track` → SSE. Ownership check → emitter registered in a per-order channel → **snapshot**

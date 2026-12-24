@@ -24,6 +24,11 @@ public interface RiderRepository extends JpaRepository<Rider, UUID> {
     @Query("update Rider r set r.online = true, r.lastSeenAt = :now, r.updatedAt = :now where r.id = :id")
     int markOnline(@Param("id") UUID id, @Param("now") OffsetDateTime now);
 
+    /** Hot path for location pings: marks online only if the caller owns the rider (one statement). */
+    @Modifying
+    @Query("update Rider r set r.online = true, r.lastSeenAt = :now, r.updatedAt = :now where r.id = :id and r.userId = :userId")
+    int markOnlineOwned(@Param("id") UUID id, @Param("userId") UUID userId, @Param("now") OffsetDateTime now);
+
     @Modifying
     @Query("update Rider r set r.online = false, r.updatedAt = :now where r.id = :id and r.online = true")
     int markOffline(@Param("id") UUID id, @Param("now") OffsetDateTime now);

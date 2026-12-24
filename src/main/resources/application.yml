@@ -1,6 +1,11 @@
 server:
   port: ${PORT:8080}
   shutdown: graceful
+  tomcat:
+    threads:
+      max: ${TOMCAT_MAX_THREADS:300}
+    accept-count: 200
+    max-connections: 8192
   error:
     include-message: never
     include-stacktrace: never
@@ -13,9 +18,9 @@ spring:
     username: ${DB_USER:tomato}
     password: ${DB_PASSWORD:tomato}
     hikari:
-      maximum-pool-size: ${DB_POOL_SIZE:10}
+      maximum-pool-size: ${DB_POOL_SIZE:25}
       minimum-idle: 2
-      connection-timeout: 5000
+      connection-timeout: 10000
       max-lifetime: 600000
       pool-name: tomato-pool
   jpa:

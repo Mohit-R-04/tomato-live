@@ -31,4 +31,18 @@ public interface RiderOfferRepository extends JpaRepository<RiderOffer, UUID> {
     List<RiderOffer> findByStatusAndExpiresAtLessThanEqualOrderByExpiresAt(OfferStatus status, OffsetDateTime cutoff);
 
     long countByOrderId(UUID orderId);
+
+    /**
+     * Hot path for GET /api/riders/{id}/offers: ownership proof and open-offer lookup in ONE statement.
+     * A rider with no open offers still yields one row with NULL offer columns; a non-owner yields none.
+     */
+    @Query(value = """
+            SELECT o.id, o.order_id
+              FROM riders r
+              LEFT JOIN rider_offers o
+                ON o.rider_id = r.id AND o.status = 'PENDING' AND o.expires_at > now()
+             WHERE r.id = :riderId AND r.user_id = :userId
+             ORDER BY o.created_at DESC
+            """, nativeQuery = true)
+    List<Object[]> findOpenOffersForOwner(@Param("riderId") UUID riderId, @Param("userId") UUID userId);
 }

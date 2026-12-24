@@ -27,22 +27,30 @@ import static org.assertj.core.api.Assertions.assertThat;
  * over 2 minutes, riders moving and pinging every 5 seconds.
  *
  * Excluded from the default test run; execute with:
- *     mvn test -Pload-tests
+ *     mvn test -Pload-tests                      # baseline: 100 riders, 300 orders, 120 s
+ *     mvn test -Pload-tests -Dload.scale=2       # 2x:       200 riders, 600 orders, 120 s
+ *
+ * Any dimension can be overridden: -Dload.riders=200 -Dload.orders=600 -Dload.duration-seconds=120
+ * -Dload.capacity=2 -Dload.restaurants=20 -Dload.customers=100.
  *
  * Real numbers are measured from the database (READY -> rider accepted) and written to
- * docs/load-simulation-results.json. Nothing here is hard-coded or estimated.
+ * docs/load-simulation-results.json (scale 1) or docs/load-simulation-results-2x.json (scale 2).
+ * Nothing here is hard-coded or estimated.
  */
 @Tag("load")
 class LoadSimulationTest extends AbstractIntegrationTest {
 
     private static final double CENTER_LAT = 17.0;
     private static final double CENTER_LNG = 81.0;
-    private static final int RIDERS = 100;
-    private static final int RESTAURANTS = 10;
-    private static final int CUSTOMERS = 50;
-    private static final int CAPACITY = 2;
-    private static final int ORDERS = 300;
-    private static final long WINDOW_MS = 120_000L;
+    private static final int SCALE = Integer.getInteger("load.scale", 1);
+    private static final int RIDERS = Integer.getInteger("load.riders", 100 * SCALE);
+    private static final int RESTAURANTS = Integer.getInteger("load.restaurants", 10 * SCALE);
+    private static final int CUSTOMERS = Integer.getInteger("load.customers", 50 * SCALE);
+    private static final int CAPACITY = Integer.getInteger("load.capacity", 2);
+    private static final int ORDERS = Integer.getInteger("load.orders", 300 * SCALE);
+    private static final long WINDOW_MS = Long.getLong("load.duration-seconds", 120L) * 1000L;
+    private static final String RESULT_FILE = System.getProperty("load.result-file",
+            SCALE > 1 ? "docs/load-simulation-results-" + SCALE + "x.json" : "docs/load-simulation-results.json");
 
     record RiderActor(String id, String token, double lat, double lng) {
     }
@@ -254,7 +262,7 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                 (finishedAt - startMillis) / 1000.0, producedAt - startMillis, finishedAt - producedAt);
 
         Files.createDirectories(Path.of("docs"));
-        Files.writeString(Path.of("docs/load-simulation-results.json"), summary);
+        Files.writeString(Path.of(RESULT_FILE), summary);
         System.out.println("LOAD-SIMULATION-RESULTS " + summary);
 
         // Hard invariants — the whole point of the test.

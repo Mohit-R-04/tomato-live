@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -259,12 +260,27 @@ public class OfferService {
     }
 
     public List<OfferSummary> listOpenOffers(UUID riderId, AuthPrincipal principal) {
-        riderService.requireAccessible(riderId, principal);
-        OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
-        return offerRepository.findByRiderIdAndStatusOrderByCreatedAtDesc(riderId, OfferStatus.PENDING).stream()
-                .filter(o -> o.getExpiresAt().isAfter(now))
-                .map(o -> new OfferSummary(o.getId(), o.getOrderId()))
-                .toList();
+        if (principal.role() == Role.ADMIN) {
+            riderService.requireAccessible(riderId, principal);
+            OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
+            return offerRepository.findByRiderIdAndStatusOrderByCreatedAtDesc(riderId, OfferStatus.PENDING).stream()
+                    .filter(o -> o.getExpiresAt().isAfter(now))
+                    .map(o -> new OfferSummary(o.getId(), o.getOrderId()))
+                    .toList();
+        }
+        // Riders poll this endpoint frequently; one statement proves ownership and fetches open offers.
+        List<Object[]> rows = offerRepository.findOpenOffersForOwner(riderId, principal.userId());
+        if (rows.isEmpty()) {
+            riderService.requireAccessible(riderId, principal); // throws the accurate 403 / 404
+            return List.of();
+        }
+        List<OfferSummary> offers = new ArrayList<>(rows.size());
+        for (Object[] row : rows) {
+            if (row[0] != null) {
+                offers.add(new OfferSummary((UUID) row[0], (UUID) row[1]));
+            }
+        }
+        return offers;
     }
 
     /** Expires PENDING offers past their deadline, releases capacity and revives the job. */

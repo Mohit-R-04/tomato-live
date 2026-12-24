@@ -7,7 +7,7 @@ answers only from real order data.
 
 Built for the **India AI Open — Backend Engineering Challenge (Round 2)**.
 
-* **Deployed API:** _add your Render URL here after deploying_ (e.g. `https://tomato-live.onrender.com`)
+* **Deployed API:** https://tomato-live-6udm.onrender.com (Render free tier — first call after idle may take 30–60 s to wake)
 * **Swagger / OpenAPI:** `{BASE_URL}/docs` (also `/v3/api-docs`)
 * **Health:** `{BASE_URL}/health` and `{BASE_URL}/actuator/health`
 
@@ -91,7 +91,8 @@ cp .env.example .env        # edit values as needed
 | `PORT` | `8080` | HTTP port (Render injects its own) |
 | `DATABASE_URL` | `jdbc:postgresql://localhost:5432/tomato` | JDBC URL (Neon needs `?sslmode=require`) |
 | `DB_USER` / `DB_PASSWORD` | `tomato` / `tomato` | Database credentials |
-| `DB_POOL_SIZE` | `10` | Hikari max pool (use 5 on free tiers) |
+| `DB_POOL_SIZE` | `25` | Hikari max pool (use 10 on free tiers) |
+| `TOMCAT_MAX_THREADS` | `300` | Tomcat request threads (headroom for 2× concurrent clients) |
 | `REDIS_URL` | `redis://localhost:6379` | Use `rediss://…` for Upstash TLS |
 | `JWT_SECRET` | dev value | HS256 key, ≥ 32 bytes |
 | `JWT_TTL` | `PT24H` | Access token lifetime |
@@ -277,7 +278,15 @@ curl -s -N $BASE/api/orders/$ORDER_ID/track -H "Authorization: Bearer $CUST_TOKE
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 
 mvn test                 # 43 unit + integration tests (Testcontainers: Postgres + Redis)
-mvn test -Pload-tests    # the 100 riders / 300 orders / 2 minute simulation (~3 minutes)
+mvn test -Pload-tests                        # 1×: 100 riders / 300 orders / 2 minutes (~3 min)
+mvn test -Pload-tests -Dload.scale=2         # 2×: 200 riders / 600 orders / 2 minutes
+# any dimension overridable: -Dload.riders=… -Dload.orders=… -Dload.duration-seconds=… -Dload.capacity=…
+```
+
+**Production smoke test** (against the live deployment — creates one disposable actor set + one order, ends `DELIVERED`):
+
+```bash
+node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 ```
 
 **Test layout**
@@ -303,9 +312,9 @@ Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simul
 |---|---|
 | Scenario | 100 riders (capacity 2), 10 restaurants, 50 customers, 300 orders paced over 120 s, riders pinging every 5 s from drifting positions |
 | Orders created / reached READY | 300 / 300 |
-| Orders assigned | **300** (0 unassigned, drain took 686 ms) |
-| Dispatch latency (READY → rider accepted) | **P50 293 ms · P95 584 ms · P99 721 ms** · mean 310 ms · max 834 ms (300 samples) |
-| Riders' activity | 2,325 location pings · 300 offers seen · 300 accepted · 0 late accepts |
+| Orders assigned | **300** (0 unassigned, drain took 681 ms) |
+| Dispatch latency (READY → rider accepted) | **P50 332 ms · P95 705 ms · P99 885 ms** · mean 359 ms · max 1.21 s (300 samples) |
+| Riders' activity | 2,326 location pings · 300 offers seen · 300 accepted · 0 late accepts |
 | Dispatch jobs failed | 0 |
 | Double assignments | **0** |
 | Orders with more than one assignment | **0** |
@@ -313,8 +322,41 @@ Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simul
 | Capacity violations | **0** |
 
 Full JSON: [`docs/load-simulation-results.json`](docs/load-simulation-results.json) (written by the test itself, not hand-edited).
+On a laptop, run-to-run noise moves P50 by a few tens of milliseconds — an earlier run of the same test measured P50 293 ms · P95 584 ms · P99 721 ms; every run ended 300/300 with all invariants at zero.
 
 *What the numbers mean:* latency is measured in PostgreSQL as `assignments.assigned_at − orders.ready_at` and is dominated by two waits — the dispatch poll tick (40 ms in tests) and the rider client's offer-poll interval (250–650 ms in the simulation). It is not a measure of dispatch computation time.
+
+### 2× load (double the brief's requirement)
+
+The same simulation scaled to **200 riders · 600 orders · 20 restaurants · 100 customers over 120 s**, riders pinging every 5 s (~480 HTTP req/s at the client):
+
+```bash
+mvn test -Pload-tests -Dload.scale=2      # writes docs/load-simulation-results-2x.json
+```
+
+| Metric | 1× (brief) | 2× |
+|---|---|---|
+| Riders / orders / window | 100 / 300 / 120 s | **200 / 600 / 120 s** |
+| Orders assigned | 300 / 300 | **600 / 600** (0 unassigned, drain 1.15 s) |
+| Dispatch P50 / P95 / P99 | 332 / 705 / 885 ms | **312 / 645 / 847 ms** (mean 338 ms, max 1.43 s) |
+| Location pings | 2,326 | **4,739** |
+| Offers accepted | 300 | **600** |
+| Double assignments · duplicate reservations · capacity violations · failed jobs | 0 · 0 · 0 · 0 | **0 · 0 · 0 · 0** |
+
+Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results-2x.json).
+
+**What the first 2× attempt exposed (and what was changed):** at 200 riders the Hikari pool (10 connections) saturated within ~25 s (`total=10, active=10, waiting=158`) and requests cascaded into 5 s connection timeouts. Fixes, all verified by the run above:
+
+| Change | Before | After |
+|---|---|---|
+| Hikari max pool (`DB_POOL_SIZE`) | 10 | **25** default (10 on Render free tier) |
+| Hikari connection timeout | 5 s | 10 s |
+| Tomcat threads (`TOMCAT_MAX_THREADS`) / accept queue / max connections | 200 / 100 / 8192 | **300 / 200 / 8192** |
+| `GET /api/riders/{id}/offers` (polled by every rider ~2×/s) | 2 transactions (ownership SELECT + offers SELECT) | **1 SQL statement** (LEFT JOIN ownership + open offers) |
+| `POST /api/riders/{id}/location` | ownership SELECT + online UPDATE | **1 ownership-checked UPDATE** |
+| Durable location snapshot | SELECT + INSERT/UPDATE | **single `INSERT … ON CONFLICT DO UPDATE`** |
+
+All 43 unit/integration tests still pass after these changes.
 
 ---
 
@@ -323,26 +365,49 @@ Full JSON: [`docs/load-simulation-results.json`](docs/load-simulation-results.js
 | Piece | Service | Notes |
 |---|---|---|
 | App | **Render** free web service (Docker) | `render.yaml` blueprint included; Render sets `PORT`; health check `/health` |
-| Postgres | **Neon** free | Use the pooled endpoint; `DB_POOL_SIZE=5` on free tier |
+| Postgres | **Neon** free | Use the pooled endpoint; `DB_POOL_SIZE=10` on free tier |
 | Redis | **Upstash** free | TLS URL (`rediss://…`); Lettuce handles TLS from the URL |
 | AI | **Gemini API** free key | Set `GEMINI_API_KEY`; if absent, support answers use the grounded fallback |
 | Source | GitHub (public) | Push the repo; Render auto-deploys |
 
 ### Step-by-step
 
-1. Push this repository to a public GitHub repo.
-2. Neon → create project → copy the JDBC URL (`?sslmode=require`) → set `DATABASE_URL`, `DB_USER`, `DB_PASSWORD` on Render.
-3. Upstash → create Redis DB → copy `rediss://…` → set `REDIS_URL`.
-4. Render → **New → Blueprint** → select the repo (uses `render.yaml`) or create a Docker web service manually with the env vars from [.env.example](.env.example). **Set `EVAL_MODE=true` and keep `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`.**
-5. Optional: add `GEMINI_API_KEY` from Google AI Studio.
-6. Verify: `curl https://<service>.onrender.com/health`, open `/docs`, call `POST /api/eval/actors`.
-7. Put the URL in the header of this README.
+1. Push this repository to a public GitHub repo. **Done — https://github.com/Mohit-R-04/tomato-live (branch `master`).**
+2. Neon → create project → copy the JDBC URL (`?sslmode=require`) → set `DATABASE_URL`, `DB_USER`, `DB_PASSWORD` on Render. **Done — Neon project `tomato-live-asia`, Singapore (`aws-ap-southeast-1`).**
+3. Upstash → create Redis DB → copy `rediss://…` → set `REDIS_URL`. **Done — Upstash `tomato-live`, Mumbai (`ap-south-1`), TLS enabled.**
+4. Render → Docker web service `tomato-live`, Singapore, Free plan, health check `/health`, with `EVAL_MODE=true` and `PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test`. **Done — https://tomato-live-6udm.onrender.com.**
+5. Optional: add `GEMINI_API_KEY` from Google AI Studio (without it, `/api/support/ask` answers with `source: "fallback"` from the same tools).
+6. Verify: `curl https://tomato-live-6udm.onrender.com/health`, open `/docs`, call `POST /api/eval/actors`.
+
+### Live deployment verification
+
+Verified against **https://tomato-live-6udm.onrender.com** (not locally):
+
+| Check | Result |
+|---|---|
+| `GET /health` | 200 `{"status":"UP"}` |
+| `GET /v3/api-docs` | 200 |
+| `GET /docs` | 302 → `/swagger-ui/index.html` |
+| `POST /api/eval/actors` | 200 (real users/profiles + JWTs, riders placed online) |
+| `POST /api/orders` + `Idempotency-Key` | 201, replay 200 same id, changed payload 409 `IDEMPOTENCY_KEY_REUSED` |
+| Payment webhook | stale/forged 401, signed event `processed`, replay `duplicate`, order `PAID` |
+| Dispatch via Postgres queue | offer to nearest rider in ~0.7–1.8 s on a free instance |
+| Offer accept | 200, `rider_id` set, open offers empty after accept |
+| SSE `/api/orders/{id}/track` over Cloudflare/Render | 200 `text/event-stream`, `snapshot` → `location` + `eta` → `status` → stream closes on `DELIVERED` |
+| `POST /api/support/ask` | 200 grounded answer with `tools_used` |
+| `POST /api/eval/actors` | 200 |
+
+The full scripted check is [scripts/prod-smoke.mjs](scripts/prod-smoke.mjs):
+
+```bash
+node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
+```
 
 ### Free-tier limitations (honest notes)
 
 * **Render free instances sleep** after ~15 minutes idle; the first request afterwards takes ~30–60 s to cold start. Webhooks/SSE during sleep will fail until it wakes.
 * Free Render has **512 MB RAM**; the Dockerfile defaults to `MaxRAMPercentage=70` and Serial GC so the Spring Boot process fits. Postgres/Redis are external, so only the JVM lives in that 512 MB.
-* **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=5`.
+* **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=10`.
 * **Upstash free** has a monthly command budget; the simulation and live pings consume commands (2 per ping). Riders' 5 s pings are the dominant consumer.
 * **Gemini free tier** has per-minute request limits; the support endpoint returns the deterministic fallback on quota errors/timeouts.
 * SSE connections are in-memory per instance; the free plan runs one instance, so no cross-instance fan-out is needed. Running more than one instance would require shared pub/sub for tracking (see ARCHITECTURE.md §11).
