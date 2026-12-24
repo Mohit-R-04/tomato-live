@@ -391,17 +391,19 @@ Verified against **https://tomato-live-6udm.onrender.com** (not locally):
 | `POST /api/eval/actors` | 200 (real users/profiles + JWTs, riders placed online) |
 | `POST /api/orders` + `Idempotency-Key` | 201, replay 200 same id, changed payload 409 `IDEMPOTENCY_KEY_REUSED` |
 | Payment webhook | stale/forged 401, signed event `processed`, replay `duplicate`, order `PAID` |
-| Dispatch via Postgres queue | offer to nearest rider in ~0.7–1.8 s on a free instance |
+| Dispatch via Postgres queue | offer to nearest rider in 0.7–3.1 s across runs on a free instance |
 | Offer accept | 200, `rider_id` set, open offers empty after accept |
 | SSE `/api/orders/{id}/track` over Cloudflare/Render | 200 `text/event-stream`, `snapshot` → `location` + `eta` → `status` → stream closes on `DELIVERED` |
-| `POST /api/support/ask` | 200 grounded answer with `tools_used` |
+| `POST /api/support/ask` | 200 grounded answer (`source: "fallback"` — no `GEMINI_API_KEY` set on Render); `tools_used`: getOrderDetails, calculateETA, getDelayReason, getRiderLocation |
 | `POST /api/eval/actors` | 200 |
 
-The full scripted check is [scripts/prod-smoke.mjs](scripts/prod-smoke.mjs):
+**30/30 checks passed** with the scripted end-to-end smoke test ([scripts/prod-smoke.mjs](scripts/prod-smoke.mjs)), run against the live deployment on the build currently serving traffic:
 
 ```bash
 node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 ```
+
+It creates one disposable actor set (1 rider, 1 restaurant, 2 customers) and one order, drives it to `DELIVERED`, and checks: health, actors, ping 202, create 201 (`total 450`), replay 200 same id, payload reuse 409, cross-customer 403, pre-payment ACCEPTED 409, stale webhook 401, signed webhook `processed`, order `PAID`, replayed webhook `duplicate`, ACCEPTED, READY, dispatch offer, accept (assignment created, `rider_id` set, offers empty), SSE stream open + `snapshot` + `location` + `eta` + `PICKED_UP` + `DELIVERED` + stream close, support answer from tools, final `DELIVERED`, terminal 409.
 
 ### Free-tier limitations (honest notes)
 

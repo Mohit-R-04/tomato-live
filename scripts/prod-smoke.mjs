@@ -224,9 +224,10 @@ async function main() {
   const offersAfter = await api('GET', `/api/riders/${rider.id}/offers`, rider.token);
   record('Offer list is empty after acceptance', (offersAfter.json?.offers ?? []).length === 0, `open offers=${(offersAfter.json?.offers ?? []).length}`);
 
-  // 13. SSE tracking
+  // 13. SSE tracking (headers are awaited with a hard bound so a stalled stream fails fast)
   const sse = openSse(order.id, customer.token);
-  await sse.ready;
+  const sseStatus = await Promise.race([sse.ready, sleep(15000).then(() => 0)]);
+  record('SSE stream opened (headers received)', sseStatus === 200, `HTTP ${sseStatus || 'timeout'}`);
   const snapshot = await sse.waitFor((e) => e.name === 'snapshot', 10000);
   record('SSE snapshot on connect', !!snapshot && snapshot.data.includes('"type":"snapshot"') && snapshot.data.includes('"rider_id"'),
     snapshot ? `id=${snapshot.id}, bytes=${snapshot.data.length}` : 'no snapshot');
