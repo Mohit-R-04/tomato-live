@@ -442,7 +442,7 @@ The factor is stored on every offer (`rider_offers.surge_multiplier`) and logged
 
 ### Live deployment verification
 
-Verified against **https://tomato-live-6udm.onrender.com** (not locally):
+Verified against **https://tomato-live-6udm.onrender.com** (not locally), on the build currently serving traffic (`f131352`, 2026-12-25):
 
 | Check | Result |
 |---|---|
@@ -456,7 +456,8 @@ Verified against **https://tomato-live-6udm.onrender.com** (not locally):
 | Offer accept | 200, `rider_id` set, open offers empty after accept |
 | SSE `/api/orders/{id}/track` over Cloudflare/Render | 200 `text/event-stream`, `snapshot` → `location` + `eta` → `status` → stream closes on `DELIVERED` |
 | `POST /api/support/ask` | 200 answer from **Gemini** (`source: "gemini"`), grounded in tool calls: "Where is my order?" → getOrderDetails + getRiderLocation + calculateETA; "Why is it late?" → getOrderDetails + getDelayReason; "What did I order…" → getOrderDetails |
-| `POST /api/eval/actors` | 200 |
+| Bonus: rate limiting (live) | 31st login from one `X-Forwarded-For` IP → `429 RATE_LIMITED` with `Retry-After: 2`, `X-RateLimit-Limit: 30`, `X-RateLimit-Remaining: 0`; another IP unaffected (401, remaining 29); `/health` untouched |
+| Bonus: route batching + route (live, 8/8 checks) | capacity-2 rider: order A offered and accepted; nearby order B **batched to the same rider** and accepted; `GET /api/riders/{id}/route` → `batch_size: 2`, shared `batch_id`, 4 stops `1:PICKUP 2:PICKUP 3:DROPOFF 4:DROPOFF`; batched order carries the same `rider_id`; route empty after both delivered |
 
 **Measured latency on the live free instance** (client in India → Cloudflare → Render Singapore 0.1 CPU → Neon Singapore / Upstash Mumbai; medians of repeated calls): `/health` 111 ms · `GET /api/riders/{id}/offers` 109 ms · `GET /api/orders/{id}` 313 ms · `POST /api/orders` 256 ms · `POST /api/riders/{id}/location` ~0.9 s (dominated by the cross-region Redis round trip; the three Redis writes share one pipeline round trip). Dispatch offer observed 0.76–2.8 s after READY across runs on the free CPU (includes the smoke client's 400 ms poll interval).
 
