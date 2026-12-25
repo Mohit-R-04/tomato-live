@@ -1,7 +1,7 @@
 name: Keep-alive
 
 # Render's free plan spins a web service down after 15 minutes without inbound
-# traffic, and the next request then pays ~30-60 s of cold start. This workflow
+# traffic, and the next request then pays a ~3-4 minute cold start. This workflow
 # sends a tiny GET /health every 5 minutes so the instance stays warm 24/7.
 # 5 minutes (GitHub's minimum cron granularity) leaves two missed runs of margin
 # under Render's 15-minute idle window, even when GitHub delays a scheduled run.
@@ -20,22 +20,28 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - name: Ping /health (retry while the instance wakes)
+        # A spun-down free instance wakes on the first request and then answers 502/000
+        # for ~2-4 minutes while Spring Boot starts on the 0.1-CPU free instance, so this
+        # retries for up to ~10 minutes before declaring the run failed.
         env:
           APP_URL: https://tomato-live-6udm.onrender.com
         run: |
-          for attempt in 1 2 3; do
-            out=$(curl -sS -o /tmp/health.json -w '%{http_code} %{time_total}' --max-time 90 "$APP_URL/health" 2>/dev/null || echo "000 0")
+          start=$(date +%s)
+          for attempt in 1 2 3 4 5 6 7 8; do
+            out=$(curl -sS -o /tmp/health.json -w '%{http_code} %{time_total}' --max-time 60 "$APP_URL/health" 2>/dev/null || echo "000 0")
             code=${out%% *}
             secs=${out##* }
-            echo "attempt $attempt: HTTP $code in ${secs}s"
+            elapsed=$(( $(date +%s) - start ))
+            echo "attempt $attempt: HTTP $code in ${secs}s (elapsed ${elapsed}s)"
             if [ "$code" = "200" ]; then
               cat /tmp/health.json; echo
+              echo "instance is awake and healthy after ${elapsed}s"
               exit 0
             fi
-            sleep 10
+            sleep 20
           done
-          echo "keep-alive failed: /health did not return 200"
+          echo "keep-alive failed: /health did not return 200 within 8 attempts"
           exit 1

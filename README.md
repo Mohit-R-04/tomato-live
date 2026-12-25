@@ -471,9 +471,9 @@ It creates one disposable actor set (1 rider, 1 restaurant, 2 customers) and one
 
 ### Keeping the free instance warm (no cold starts)
 
-Render spins a Free web service down after **15 minutes with no inbound traffic** ([docs](https://render.com/docs/free)). The fix is a tiny external request on a shorter interval: any HTTP hit counts as traffic and resets the idle timer.
+Render spins a Free web service down after **15 minutes with no inbound traffic** ([docs](https://render.com/docs/free)). The fix is a tiny external request on a shorter interval: any HTTP hit counts as traffic and resets the idle timer. Measured on this service: a cold start takes **~3–4 minutes** (the first request triggers wake-up; Spring Boot then boots on the 0.1-CPU free instance and answers `502` until it is healthy).
 
-**Included and live: GitHub Actions keep-alive** — `.github/workflows/keep-alive.yml` runs on `cron: '*/5 * * * *'` (plus manual `workflow_dispatch`) and does `GET /health` with 3 attempts of up to 90 s each, so even if the service happens to be waking, the run waits for it and fails loudly if it does not come back. GitHub's minimum cron granularity is 5 minutes, and 5 minutes leaves two missed runs of margin under the 15-minute idle window. Verified by manually dispatching the workflow (run history: `gh run list --workflow=keep-alive.yml`).
+**Included and live: GitHub Actions keep-alive** — `.github/workflows/keep-alive.yml` runs on `cron: '*/5 * * * *'` (plus manual `workflow_dispatch`) and does `GET /health` with up to 8 attempts (60 s timeout, 20 s apart — ~10 minutes total), so a run that lands on a spun-down instance waits through the whole boot and fails loudly only if it never comes back. GitHub's minimum cron granularity is 5 minutes, and 5 minutes leaves two missed runs of margin under the 15-minute idle window. Verified by manually dispatching the workflow (run history: `gh run list --workflow=keep-alive.yml`): a dispatch that hit a spun-down instance saw `502` for ~3 minutes while it booted, then `200`; a later dispatch on the warm instance got `200` on the first attempt.
 
 ```bash
 gh workflow run keep-alive.yml          # trigger one ping now
@@ -495,7 +495,7 @@ Other caveats: GitHub pauses scheduled workflows in a public repo after **60 day
 ### Free-tier limitations (honest notes)
 
 * **Render build network:** Render's shared builders are intermittently rate-limited by Maven Central (HTTP 429), so the Dockerfile points Maven at Google's full Central mirror (`docker/settings.xml`) and retries, falling back to default Central on the last attempt; it also builds in a single pass with `-Dmaven.test.skip=true` so test-scope artifacts are never fetched during an image build.
-* **Render free instances sleep** after ~15 minutes without inbound traffic; the first request afterwards takes ~30–60 s to cold start (webhooks/SSE during sleep fail until it wakes). **Mitigated: a GitHub Actions keep-alive pings `/health` every 5 minutes** — see "Keeping the free instance warm" below.
+* **Render free instances sleep** after ~15 minutes without inbound traffic; the first request afterwards takes **~3–4 minutes** to cold start on this service (webhooks/SSE during sleep fail until it wakes). **Mitigated: a GitHub Actions keep-alive pings `/health` every 5 minutes** — see "Keeping the free instance warm" below.
 * Free Render has **512 MB RAM**; the Dockerfile defaults to `MaxRAMPercentage=70` and Serial GC so the Spring Boot process fits. Postgres/Redis are external, so only the JVM lives in that 512 MB.
 * **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=10`.
 * **Upstash free** has a monthly command budget; the simulation and live pings consume commands (2 per ping). Riders' 5 s pings are the dominant consumer.
