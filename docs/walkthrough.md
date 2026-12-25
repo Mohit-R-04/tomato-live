@@ -112,12 +112,12 @@ and location ping) to one statement each — worth mentioning as evidence of loa
 
 ## 18:00 – 20:00  Results, limits, what I would do next
 
-* `mvn test` → 62/62 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
+* `mvn test` → 68/68 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
   script `scripts/prod-smoke.mjs` against the live Render URL.
 * Honest limits: ETA is straight-line; SSE hub is in-process (multi-instance needs shared pub/sub);
-  free-tier cold starts; of the bonus items, rate limiting is implemented and live-verified (429 + Retry-After + X-RateLimit headers); route batching and surge-aware assignment are not built.
+  free-tier cold starts; all three bonus items are implemented — rate limiting (429 + Retry-After + X-RateLimit headers), route batching (shared `batch_id`, `GET /api/riders/{id}/route`), surge-aware assignment (`DispatchScorer`, `surge_multiplier` on offers).
 * Next with more time: Redis pub/sub or LISTEN/NOTIFY for cross-instance SSE, stale-offer re-offer after
-  full circle, per-rider route batching (capacity is already modelled as ≥ 2 slots), rate limiting at the gateway.
+  full circle, per-rider route batching (a second order on the same route), surge-aware scoring and rate limiting at the gateway.
 
 ---
 

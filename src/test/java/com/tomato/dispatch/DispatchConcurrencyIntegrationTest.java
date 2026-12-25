@@ -132,8 +132,8 @@ class DispatchConcurrencyIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void lateAcceptAfterExpiryIsRejectedAndReservationIsReleased() {
-        double lat = 14.1;
-        double lng = 80.1;
+        double lat = 14.4;
+        double lng = 80.4;
         JsonNode actors = createActors(1, 1, 1, lat, lng, 1);
         String riderId = actors.path("riders").get(0).path("id").asText();
         String riderToken = actors.path("riders").get(0).path("token").asText();
@@ -171,8 +171,8 @@ class DispatchConcurrencyIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void decliningAnOfferMovesItToTheNextNearestRider() {
-        double lat = 14.2;
-        double lng = 80.2;
+        double lat = 14.8;
+        double lng = 80.8;
         JsonNode actors = createActors(2, 1, 1, lat, lng, 1);
         String nearRiderId = actors.path("riders").get(0).path("id").asText();
         String nearToken = actors.path("riders").get(0).path("token").asText();
@@ -222,8 +222,8 @@ class DispatchConcurrencyIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void databaseConstraintsRejectDoubleOffersDoubleAssignmentsAndCapacityOverflow() {
-        double lat = 14.3;
-        double lng = 80.3;
+        double lat = 15.2;
+        double lng = 81.2;
         JsonNode actors = createActors(1, 1, 1, lat, lng, 1);
         String riderId = actors.path("riders").get(0).path("id").asText();
         String riderToken = actors.path("riders").get(0).path("token").asText();

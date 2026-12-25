@@ -50,7 +50,7 @@ class RateLimitIntegrationTest extends AbstractIntegrationTest {
 
     @Test
     void authenticatedRequestsCarryRateLimitHeaders() {
-        JsonNode actors = createActors(1, 1, 1, 13.0827, 80.2707, 1);
+        JsonNode actors = createActors(1, 1, 1, 18.5, 76.5, 1);
         String riderToken = actors.path("riders").get(0).path("token").asText();
         String riderId = actors.path("riders").get(0).path("id").asText();
 

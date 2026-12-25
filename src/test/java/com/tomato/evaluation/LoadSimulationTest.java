@@ -246,6 +246,16 @@ class LoadSimulationTest extends AbstractIntegrationTest {
         double dP99 = percentile(decisionLatencies, 99);
         double dMean = decisionLatencies.stream().mapToDouble(Double::doubleValue).average().orElse(0);
 
+        // Bonus feature metrics (informational): how often batching and surge-awareness kicked in.
+        int batchedAssignments = jdbc.queryForObject("""
+                select count(*) from assignments a join orders o on o.id = a.order_id
+                 where o.ready_at >= ? and a.batch_id is not null
+                """, Integer.class, windowStart);
+        int surgeOffers = jdbc.queryForObject("""
+                select count(*) from rider_offers f join orders o on o.id = f.order_id
+                 where o.ready_at >= ? and f.surge_multiplier > 1.00
+                """, Integer.class, windowStart);
+
         String summary = """
                 {
                   "scenario": {"riders": %d, "restaurants": %d, "customers": %d, "rider_capacity": %d, "orders": %d, "window_seconds": %d},
@@ -265,6 +275,7 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                     "duplicate_active_reservations": %d,
                     "capacity_violations": %d
                   },
+                  "bonus": {"batched_assignments": %d, "surge_aware_offers": %d},
                   "duration_seconds": %.1f,
                   "load_window_ms": %d,
                   "drain_ms": %d
@@ -278,6 +289,7 @@ class LoadSimulationTest extends AbstractIntegrationTest {
                 decisionLatencies.size(),
                 pingsSent.get(), offersSeen.get(), offersAccepted.get(), offersRejected.get(),
                 doubleAssignments, ordersNeedingReoffer, duplicateActiveReservations, capacityViolations,
+                batchedAssignments, surgeOffers,
                 (finishedAt - startMillis) / 1000.0, producedAt - startMillis, finishedAt - producedAt);
 
         Files.createDirectories(Path.of("docs"));

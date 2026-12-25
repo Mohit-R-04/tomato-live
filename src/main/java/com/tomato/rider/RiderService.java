@@ -123,9 +123,14 @@ public class RiderService {
     /** Nearest riders around a point that have pinged within the freshness threshold. */
     @Transactional(readOnly = true)
     public List<RiderCandidate> findCandidates(double lat, double lng) {
+        return findCandidatesWithin(lat, lng, properties.dispatch().searchRadiusKm());
+    }
+
+    /** Fresh (online) riders around a point, nearest first, inside an explicit radius. */
+    public List<RiderCandidate> findCandidatesWithin(double lat, double lng, double radiusKm) {
         long now = System.currentTimeMillis();
         long thresholdMs = properties.rider().offlineThresholdSeconds() * 1000L;
-        return locationStore.searchNearby(lat, lng, properties.dispatch().searchRadiusKm(), properties.dispatch().maxCandidates())
+        return locationStore.searchNearby(lat, lng, radiusKm, properties.dispatch().maxCandidates())
                 .stream()
                 .filter(candidate -> locationStore.isFresh(candidate.riderId(), now, thresholdMs))
                 .toList();

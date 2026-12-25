@@ -63,7 +63,7 @@ public abstract class AbstractIntegrationTest {
         registry.add("tomato.dispatch.poll-interval-ms", () -> "40");
         registry.add("tomato.dispatch.retry-backoff-seconds", () -> "1");
         registry.add("tomato.dispatch.expiry-sweep-interval-ms", () -> "200");
-        registry.add("tomato.dispatch.search-radius-km", () -> "10");
+        registry.add("tomato.dispatch.search-radius-km", () -> "6");
         registry.add("tomato.rider.heartbeat-scan-interval-ms", () -> "500");
         registry.add("tomato.rider.location-snapshot-interval-seconds", () -> "0");
         registry.add("tomato.outbox.poll-interval-ms", () -> "100");

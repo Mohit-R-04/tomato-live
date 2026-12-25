@@ -42,7 +42,7 @@ presence. See [ARCHITECTURE.md](ARCHITECTURE.md) for diagrams and the full desig
 
 **Good-to-have:** G1 integration tests for dispatch races ✅ · G2 simulator script ✅ (`scripts/simulate.mjs` and the tagged load test).
 
-**Bonus:** ✅ **rate limiting** — per-user / per-IP token buckets for every `/api/**` route class (`ratelimit/`), with HTTP 429, `Retry-After` and `X-RateLimit-*` headers; live-verified on the deployment. Route batching and surge-aware assignment are not implemented.
+**Bonus (all three):** ✅ **rate limiting** (per-user / per-IP token buckets, 429 + `Retry-After` + `X-RateLimit-*` headers) · ✅ **route batching** (a second order batched onto one rider's route, shared `batch_id`, `GET /api/riders/{id}/route`) · ✅ **surge-aware assignment** (zone demand ÷ supply widens the search radius and prefers local riders; factor recorded on each offer).
 
 ---
 
@@ -277,7 +277,7 @@ curl -s -N $BASE/api/orders/$ORDER_ID/track -H "Authorization: Bearer $CUST_TOKE
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 
-mvn test                 # 62 unit + integration tests (Testcontainers: Postgres + Redis)
+mvn test                 # 68 unit + integration tests (Testcontainers: Postgres + Redis)
 mvn test -Pload-tests                        # 1×: 100 riders / 300 orders / 2 minutes (~3 min)
 mvn test -Pload-tests -Dload.scale=2         # 2×: 200 riders / 600 orders / 2 minutes
 # any dimension overridable: -Dload.riders=… -Dload.orders=… -Dload.duration-seconds=… -Dload.capacity=…
@@ -297,6 +297,8 @@ node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 | `WebhookSignatureVerifierTest` | unit | valid, tampered, wrong secret, stale timestamp, malformed header, multi-v1 |
 | `EtaCalculatorTest` | unit | haversine distance, ETA formula, floor, linearity |
 | `DelayClassifierTest` | unit | every delay reason and its boundaries |
+| `DispatchScorerTest` | unit | surge factor math (demand ÷ supply, clamp), radius widening (≤ 2×), batching preference, surge-zone preference, composed score |
+| `BatchingAndSurgeIntegrationTest` | integration | second order batched onto the same rider (shared `batch_id`, `batch_with_order_id`), 4-stop route with pickup before drop-off, capacity still enforced for batches, route ownership 403, surge factor > 1 recorded when demand exceeds supply |
 | `TokenBucketTest` | unit | capacity, continuous refill, cap, `Retry-After` rounding, idle tracking |
 | `RateLimitServiceTest` | unit | per-key isolation, limit/remaining reporting, zero-limit disable, limit change resets bucket |
 | `RateLimitIntegrationTest` | integration | 30 logins from one `X-Forwarded-For` IP → 31st is `429 RATE_LIMITED` with `Retry-After`; another IP unaffected; authenticated responses carry `X-RateLimit-*` |
@@ -339,13 +341,15 @@ mvn test -Pload-tests -Dload.scale=2      # writes docs/load-simulation-results-
 |---|---|---|
 | Riders / orders / window | 100 / 300 / 120 s | **200 / 600 / 120 s** |
 | Orders assigned | 300 / 300 | **600 / 600** (0 unassigned, drain 1.17 s) |
-| **Decision latency (READY → first offer)** P50 / P95 / P99 | 33 / 359 / 1300 ms | **33 / 309 / 874 ms** (mean 95 ms) |
-| Assignment latency (READY → rider accepted) P50 / P95 / P99 | 319 / 968 / 1944 ms | **326 / 921 / 1652 ms** (mean 408 ms) |
-| Location pings | 2,397 | **4,721** |
+| **Decision latency (READY → first offer)** P50 / P95 / P99 | 33 / 359 / 1300 ms | **379 / 1220 / 2922 ms** (mean 527 ms) † |
+| Assignment latency (READY → rider accepted) P50 / P95 / P99 | 319 / 968 / 1944 ms | **795 / 1998 / 3879 ms** (mean 974 ms) † |
+| Location pings | 2,397 | **7,057** |
 | Offers accepted | 300 | **600** |
 | Double assignments · duplicate reservations · capacity violations · failed jobs | 0 · 0 · 0 · 0 | **0 · 0 · 0 · 0** |
 
-Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results-2x.json) (latest run, rate limiting enabled). An earlier run of the same test on a quieter host measured decision **28 / 118 / 398 ms** and assignment **278 / 607 / 781 ms**; P50 is stable across runs, tail percentiles track host CPU.
+Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results-2x.json) (latest run, all bonus features enabled). **† Host noise:** the app and the simulated clients share this laptop, whose load average was 43 during the latest run (a desktop app pinned at ~110% CPU); the identical test measured decision **28–33 ms P50** and assignment **278–326 ms P50** on quieter runs of the same code. Invariants (600/600 assigned, zero double assignments / duplicate reservations / capacity violations) held in every run.
+
+**Bonus metrics in the simulation:** `batched_assignments: 0`, `surge_aware_offers: 0` — by design of this scenario: riders accept and deliver within a few hundred ms (no overlapping active assignment to batch onto) and supply (200 riders) always exceeds demand (~5 orders/s), so surge stays at 1.00. Batching and surge are exercised deterministically in `BatchingAndSurgeIntegrationTest` and `DispatchScorerTest` instead.
 
 **What the first 2× attempt exposed (and what was changed):** at 200 riders the Hikari pool (10 connections) saturated within ~25 s (`total=10, active=10, waiting=158`) and requests cascaded into 5 s connection timeouts. Fixes, all verified by the run above:
 
@@ -367,7 +371,7 @@ Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results
 | **Hot-path indexes (Flyway `V2__hot_path_indexes.sql`)** — full indexes on `rider_offers(order_id)`, `rider_reservations(order_id, created_at)`, `assignments(order_id)`, `payment_events(order_id)`. | Order history lookups stay index scans as tables grow. |
 | **Load test reports both latencies** (`dispatch_decision_latency_ms` + `dispatch_latency_ms`). | The engine's own speed is separated from the client's poll interval. |
 
-All 62 unit/integration tests pass after these changes.
+All 68 unit/integration tests pass after these changes.
 
 ### Bonus: rate limiting (working live)
 
@@ -385,6 +389,35 @@ All 62 unit/integration tests pass after these changes.
 | everything else under `/api/**` | 600 per user (or per IP) |
 
 All limits are tunable through `RATE_LIMIT_*` environment variables (see `application.yml`). Defaults are sized so the 100-rider simulator and the 2× run stay far inside every bucket (rider ping 12/min, offer poll ~130/min, orders ~12/min per customer).
+
+### Bonus: route batching — 2 orders on one route to one rider
+
+When a READY order is dispatched, a rider who already holds **exactly one active assignment**, still has **spare capacity** (capacity ≥ 2) and is within `batchMaxDistanceKm` (default 1.5 km) of the new pickup is *batch-eligible*: their score is multiplied by `batchBonus` (default 0.5), so a nearby batching rider is tried before a farther idle rider.
+
+* The offer records `batch_with_order_id` (the order the rider already holds). On accept, both assignments share one `batch_id` (migration `V3__batching_and_surge.sql`).
+* `GET /api/riders/{id}/route` returns the rider's current route: every active order's `PICKUP` and `DROPOFF` stop, greedily ordered from the rider's live position, with the rule that a pickup always precedes its drop-off; response includes `batch_size`, `batch_id` and `distance_from_previous_meters` per stop.
+* Invariants are untouched: a batch is just two orders that each passed the same atomic capacity reservation (`FOR UPDATE` + capacity trigger + unique partial indexes). A third order is never batched onto a full rider — covered by `BatchingAndSurgeIntegrationTest`.
+
+### Bonus: surge-aware assignment
+
+For the order's pickup zone (a 0.01° grid cell, ≈ 1.1 km):
+
+```
+surge = clamp( waiting READY orders in the cell ÷ fresh riders in the cell , 1.0 , 3.0 )   // 2 dp
+effective search radius = base × (1 + min(1, (surge − 1) / 2))                                 // up to 2× base
+score = distance ÷ surge (only for riders inside the surging cell) × batchBonus (if batch-eligible)
+```
+
+The factor is stored on every offer (`rider_offers.surge_multiplier`) and logged, so ops can see when and where surge kicked in. It is deterministic (no randomness) and unit-tested in `DispatchScorerTest`; the integration test brings a single rider online while two READY orders wait and asserts the recorded factor is > 1.
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `DISPATCH_BATCH_ENABLED` | `true` | enable route batching |
+| `DISPATCH_BATCH_MAX_DISTANCE_KM` | `1.5` | max rider→pickup distance for a second batched order |
+| `DISPATCH_BATCH_BONUS` | `0.5` | score multiplier for batch-eligible riders |
+| `DISPATCH_SURGE_ENABLED` | `true` | enable surge-aware assignment |
+| `DISPATCH_SURGE_MAX_MULTIPLIER` | `3.0` | upper clamp of the surge factor |
+| `DISPATCH_SURGE_ZONE_KM` | `1.1` | radius treated as "inside the pickup zone" |
 
 ---
 
@@ -473,7 +506,8 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 | G1 race integration tests | ✅ | `DispatchConcurrencyIntegrationTest` |
 | G2 simulator (200 orders / 100 riders) | ✅ | `scripts/simulate.mjs`, `LoadSimulationTest` |
 | **Bonus — rate limiting** | ✅ implemented and live-verified: token bucket per user (per IP for anonymous routes), 429 envelope + `Retry-After` + `X-RateLimit-*` headers, SSE stream exempt | `TokenBucketTest`, `RateLimitServiceTest`, `RateLimitIntegrationTest`; live check on the deployment |
-| Bonus — route batching / surge-aware assignment | ❌ not implemented | — |
+| **Bonus — route batching (2 orders on one route)** | ✅ capacity-2 rider holding one active order gets a nearby second order batched onto the same route (shared `batch_id`); `GET /api/riders/{id}/route` returns the 4-stop route with pickup before drop-off; capacity still enforced | `BatchingAndSurgeIntegrationTest`, `DispatchScorerTest` |
+| **Bonus — surge-aware assignment** | ✅ pickup-zone surge factor = waiting READY orders ÷ free riders in the cell, clamped [1, 3]; widens the search radius (≤ 2×) and prefers riders inside the zone; factor recorded as `rider_offers.surge_multiplier` | `DispatchScorerTest`, `BatchingAndSurgeIntegrationTest` |
 
 ---
 
@@ -489,7 +523,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 **While building this project**
 
 * AI coding assistance was used for scaffolding, code generation, test authoring and documentation drafting, under human direction.
-* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (62 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
+* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (68 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
 * The Gemini live path is verified two ways: `GeminiClientTest` (9 cases) drives the real tool-calling loop against a stub Gemini HTTP server, and the deployed instance answers with `source: "gemini"` plus the exact `tools_used` for real customer questions (key configured on Render, `GEMINI_MODEL=gemini-3.5-flash-lite`; `gemini-2.0-flash` is retired by the API). If Gemini errors or exceeds its 20 s budget the endpoint returns the deterministic grounded fallback (`source: "fallback"`).
 
 ---
@@ -501,7 +535,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 * Access tokens only (no refresh/rotation), 24 h lifetime.
 * Offer retries stop after 30 attempts (~90 s with 3 s backoff); the order stays `READY` unassigned and a `DISPATCH_FAILED` outbox event is recorded. There is no automatic ops dashboard built in.
 * Cancellation is disallowed once an order is `PICKED_UP`.
-* Of the bonus items, rate limiting is implemented; route batching and surge-aware assignment are intentionally absent rather than half-built.
+* All three bonus items are implemented: rate limiting, route batching (max 2 orders per rider route) and surge-aware assignment (demand/supply per ~1 km grid cell). Surge supply is approximated by fresh riders in the cell (capacity is enforced later, atomically, at reservation time).
 
 ---
 

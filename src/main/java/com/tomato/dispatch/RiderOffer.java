@@ -44,4 +44,12 @@ public class RiderOffer {
 
     @Column(name = "responded_at")
     private OffsetDateTime respondedAt;
+
+    /** Set when this offer batches the order onto a rider who already has this active order. */
+    @Column(name = "batch_with_order_id")
+    private UUID batchWithOrderId;
+
+    /** Surge factor of the pickup zone when the offer was created (1.00 = normal). */
+    @Column(name = "surge_multiplier", precision = 4, scale = 2)
+    private java.math.BigDecimal surgeMultiplier;
 }

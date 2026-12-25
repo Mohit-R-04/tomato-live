@@ -41,4 +41,8 @@ public class Assignment {
 
     @Column(name = "ended_at")
     private OffsetDateTime endedAt;
+
+    /** Shared by the (up to two) assignments that make up one batched rider route. */
+    @Column(name = "batch_id")
+    private UUID batchId;
 }

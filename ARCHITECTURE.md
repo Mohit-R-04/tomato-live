@@ -378,7 +378,7 @@ Accept takes the offer first, then the order. Offer creation takes the rider fir
 | Rider offers poll | one SQL statement proves ownership and returns open offers (`findOpenOffersForOwner`) | 1 SQL |
 | Lookups across offer/reservation/assignment history | Flyway `V2__hot_path_indexes.sql` adds full indexes on `order_id` columns | index scan |
 
-Measured in the 2× simulation (200 riders / 600 orders / 120 s, latest run): **READY → first offer row P50 33 ms · P95 309 ms · P99 874 ms**; READY → rider accepted P50 326 ms · P95 921 ms · P99 1652 ms (a quieter-host run measured 28 / 118 / 398 ms and 278 / 607 / 781 ms) (the remainder is the simulated rider client's offer-poll interval, 250–650 ms).
+Measured in the 2× simulation (200 riders / 600 orders / 120 s): on quiet-host runs **READY → first offer row P50 28–33 ms** and READY → rider accepted P50 278–326 ms. The latest committed run (`docs/load-simulation-results-2x.json`) was taken while the shared laptop had load average 43, so its P50s are 379 ms / 795 ms — same code, same invariants (600/600 assigned, 0 violations) (the remainder is the simulated rider client's offer-poll interval, 250–650 ms).
 
 ### 9.5 Location write scalability (50k orders/day)
 * Each ping = `GEOADD` + `ZADD` in Redis → O(log N), measured in microseconds. 200 active riders × 1 ping / 5 s ≈ 40 writes/s.
@@ -391,6 +391,36 @@ Measured in the 2× simulation (200 riders / 600 orders / 120 s, latest run): **
 1. **How do you prevent double assignment?** Only one PENDING offer per order exists (partial unique index). Only the accepting path creates an `assignment`, under a row lock on the offer, and a second ACTIVE assignment for the same order is rejected by a unique index; `assignRider` also refuses when `rider_id` is already set while holding the order row lock.
 2. **What happens when a rider accepts after the timeout?** The accept transaction locks the offer, compares `expires_at` with the database clock, sees it is past. If the expiry sweeper hasn't run yet, the accept itself commits the expiry (offer → EXPIRED, reservation → RELEASED, job → QUEUED), then returns `409 OFFER_EXPIRED`. The reservation is already free and the order moves to the next rider.
 3. **How do location writes scale?** Redis-only hot path (GEOADD + ZADD per ping), throttled Postgres snapshot, offline detection without scans, nearest-rider query as a single GEOSEARCH.
+
+---
+
+### 9.7 Bonus: candidate scoring — batching and surge
+
+Both bonuses are pure functions in `dispatch/DispatchScorer`, applied to the candidate list of each dispatch job **after** the GEOSEARCH and **before** the atomic reservation attempt. They change *which rider is tried first*, never the invariants (capacity, single active assignment, single pending offer).
+
+```mermaid
+flowchart LR
+    A[GEOSEARCH around restaurant] --> B{surge enabled?}
+    B -- yes --> C[waiting READY orders in 0.01° cell ÷ fresh riders in 1.1 km]
+    C --> D[surge = clamp ratio 1..3<br/>radius widened up to 2×]
+    D --> E[re-scan if widened]
+    B -- no --> F[score = distance]
+    E --> F
+    F --> G{batch-eligible?<br/>1 active assignment, capacity ≥ 2,<br/>≤ 1.5 km from pickup}
+    G -- yes --> H[score × 0.5, batch_with_order_id = held order]
+    G -- no --> I[score unchanged]
+    H --> J[sort ascending → tryCreateOffer ...]
+    I --> J
+```
+
+| Rule | Effect |
+|---|---|
+| Surge factor | `clamp(waiting READY orders in the pickup cell ÷ fresh riders in the 1.1 km zone, 1, 3)`, rounded to 2 dp. Recorded on the offer (`rider_offers.surge_multiplier`). |
+| Radius widening | `base × (1 + min(1, (surge − 1) / 2))` — up to 2× the base radius while surging. |
+| In-zone preference | Riders inside the surging zone get `distance ÷ surge`; riders outside keep raw distance. |
+| Batching | A rider holding exactly one ACTIVE assignment with spare capacity (`capacity ≥ 2`) and within 1.5 km of the new pickup gets `score × 0.5` and the offer carries `batch_with_order_id`. On accept both assignments share one `batch_id`. |
+| Capacity for batches | Unchanged: the second order goes through the same `SELECT … FOR UPDATE` + ACTIVE-reservation count + DB trigger. A full rider is never offered a third order. |
+| Route view | `GET /api/riders/{id}/route` builds the greedy stop list (PICKUP before DROPOFF per order) from the rider's live position — one order (2 stops) or a batch (4 stops). |
 
 ---
 

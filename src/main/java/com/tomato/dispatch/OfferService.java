@@ -24,6 +24,8 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
@@ -95,6 +97,18 @@ public class OfferService {
      * simply tries the next candidate.
      */
     public boolean tryCreateOffer(UUID orderId, RiderCandidate candidate, UUID jobId) {
+        return tryCreateOffer(orderId, candidate, jobId, 1.0, null);
+    }
+
+    /**
+     * Atomically reserves capacity for the rider and creates a 30 s offer.
+     *
+     * @param surgeMultiplier  pickup-zone surge factor to record on the offer (1.0 = normal)
+     * @param batchWithOrderId when non-null, the order is batched onto this rider's route together
+     *                         with the order they already hold an ACTIVE assignment for
+     */
+    public boolean tryCreateOffer(UUID orderId, RiderCandidate candidate, UUID jobId,
+                                  double surgeMultiplier, UUID batchWithOrderId) {
         try {
             Boolean created = txTemplate.execute(status -> {
                 OffsetDateTime now = OffsetDateTime.now(ZoneOffset.UTC);
@@ -121,6 +135,19 @@ public class OfferService {
                     return false;
                 }
 
+                // Re-verify the batch partner inside the transaction: the rider must still hold an
+                // ACTIVE assignment for that order (and it must be this rider). Otherwise fall back
+                // to a normal single-order offer.
+                UUID effectiveBatchWith = batchWithOrderId;
+                if (effectiveBatchWith != null) {
+                    boolean stillValid = assignmentRepository.findFirstByOrderIdAndStatus(effectiveBatchWith, AssignmentStatus.ACTIVE)
+                            .map(a -> a.getRiderId().equals(rider.getId()))
+                            .orElse(false);
+                    if (!stillValid) {
+                        effectiveBatchWith = null;
+                    }
+                }
+
                 OffsetDateTime expiresAt = now.plusSeconds(properties.dispatch().offerTtlSeconds());
                 RiderReservation reservation = new RiderReservation();
                 reservation.setId(UUID.randomUUID());
@@ -139,12 +166,15 @@ public class OfferService {
                 offer.setStatus(OfferStatus.PENDING);
                 offer.setCreatedAt(now);
                 offer.setExpiresAt(expiresAt);
+                offer.setBatchWithOrderId(effectiveBatchWith);
+                offer.setSurgeMultiplier(BigDecimal.valueOf(surgeMultiplier).setScale(2, RoundingMode.HALF_UP));
                 offerRepository.saveAndFlush(offer);
 
                 queue.markWaitingOffer(jobId, expiresAt);
                 outboxService.record("ORDER", orderId, "OFFER_CREATED", payload(
                         "order_id", orderId, "offer_id", offer.getId(), "rider_id", rider.getId(),
-                        "expires_at", expiresAt.toString(), "distance_meters", Math.round(candidate.distanceMeters())));
+                        "expires_at", expiresAt.toString(), "distance_meters", Math.round(candidate.distanceMeters()),
+                        "surge_multiplier", offer.getSurgeMultiplier(), "batch_with_order_id", effectiveBatchWith));
                 return true;
             });
             return Boolean.TRUE.equals(created);
@@ -217,6 +247,19 @@ public class OfferService {
         assignment.setOfferId(offer.getId());
         assignment.setStatus(AssignmentStatus.ACTIVE);
         assignment.setAssignedAt(now);
+
+        // Route batching: when this offer was batched onto an order the rider already holds,
+        // both assignments share one batch_id so the rider app can render a single route.
+        if (offer.getBatchWithOrderId() != null) {
+            Assignment primary = assignmentRepository
+                    .findFirstByOrderIdAndStatus(offer.getBatchWithOrderId(), AssignmentStatus.ACTIVE).orElse(null);
+            if (primary != null && primary.getRiderId().equals(riderId)) {
+                UUID batchId = primary.getBatchId() != null ? primary.getBatchId() : primary.getId();
+                primary.setBatchId(batchId);
+                assignmentRepository.save(primary);
+                assignment.setBatchId(batchId);
+            }
+        }
         // Unique partial index ux_assignments_active_order is the last line of defence.
         assignmentRepository.saveAndFlush(assignment);
 

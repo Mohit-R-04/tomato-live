@@ -43,7 +43,13 @@ public record TomatoProperties(
                            @DefaultValue("100") long pollIntervalMs,
                            @DefaultValue("8") int workerThreads,
                            @DefaultValue("15") int lockDurationSeconds,
-                           @DefaultValue("16") int batchSize) {
+                           @DefaultValue("16") int batchSize,
+                           @DefaultValue("true") boolean batchEnabled,
+                           @DefaultValue("1.5") double batchMaxDistanceKm,
+                           @DefaultValue("0.5") double batchBonus,
+                           @DefaultValue("true") boolean surgeEnabled,
+                           @DefaultValue("3.0") double surgeMaxMultiplier,
+                           @DefaultValue("1.1") double surgeZoneKm) {
     }
 
     public record Rider(@DefaultValue("60") int offlineThresholdSeconds,
