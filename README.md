@@ -318,10 +318,10 @@ Real output of `mvn test -Pload-tests` (written by the test to [`docs/load-simul
 |---|---|
 | Scenario | 100 riders (capacity 2), 10 restaurants, 50 customers, 300 orders paced over 120 s, riders pinging every 5 s from drifting positions |
 | Orders created / reached READY | 300 / 300 |
-| Orders assigned | **300** (0 unassigned, drain took 936 ms) |
-| **Dispatch decision latency (READY → first offer row)** | **P50 33 ms · P95 359 ms · P99 1.30 s** · mean 103 ms (300 samples) |
-| Dispatch latency (READY → rider accepted) | **P50 319 ms · P95 968 ms · P99 1.94 s** · mean 389 ms (300 samples) |
-| Riders' activity | 2,397 location pings · 300 offers seen · 300 accepted · 0 late accepts |
+| Orders assigned | **300** (0 unassigned, drain took 680 ms) |
+| **Dispatch decision latency (READY → first offer row)** | **P50 35.4 ms · P95 77.3 ms · P99 205 ms** · mean 42.7 ms (300 samples) |
+| Dispatch latency (READY → rider accepted) | **P50 270.2 ms · P95 593.5 ms · P99 674.1 ms** · mean 284.5 ms (300 samples) |
+| Riders' activity | 2,338 location pings · 300 offers seen · 300 accepted · 0 late accepts |
 | Dispatch jobs failed | 0 |
 | Double assignments · duplicate active reservations · capacity violations | **0 · 0 · 0** |
 

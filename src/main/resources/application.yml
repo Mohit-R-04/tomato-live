@@ -40,8 +40,10 @@ spring:
   data:
     redis:
       url: ${REDIS_URL:redis://localhost:6379}
-      timeout: 2s
-      connect-timeout: 2s
+      # Upstash's global endpoint can take several seconds for DNS + TLS on a cold Render instance.
+      # A 2s handshake timeout caused the first eval actor seed to fail with HTTP 500.
+      timeout: 10s
+      connect-timeout: 10s
   jackson:
     property-naming-strategy: SNAKE_CASE
     default-property-inclusion: non_null
