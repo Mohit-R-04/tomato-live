@@ -150,7 +150,7 @@ sequenceDiagram
     participant Rider
 
     Rest->>API: POST /api/orders/{id}/status {READY}
-    API->>PG: lock order; set READY; INSERT dispatch_jobs ON CONFLICT DO NOTHING; outbox; COMMIT
+    API->>PG: lock order · set READY · INSERT dispatch_jobs ON CONFLICT DO NOTHING · outbox · COMMIT
     Note over API,PG: HTTP returns immediately — matching never runs on the request thread
     API--)W: after commit → coalesced immediate poll (100 ms scheduled poll stays as safety net)
 
@@ -159,18 +159,18 @@ sequenceDiagram
     RD-->>W: candidates by distance
     W->>RD: heartbeat ZSCORE per candidate (drop > 60 s old)
     loop nearest first, skipping riders already offered this order
-        W->>PG: BEGIN; lock rider FOR UPDATE; count ACTIVE reservations; INSERT reservation + offer (30 s); job → WAITING_OFFER; COMMIT
+        W->>PG: BEGIN · lock rider FOR UPDATE · count ACTIVE reservations · INSERT reservation + offer (30 s) · job → WAITING_OFFER · COMMIT
         Note over W: unique index or trigger violation → rollback, try next candidate
     end
 
     Rider->>API: GET /api/riders/{id}/offers
     Rider->>API: POST …/offers/{offerId}/accept
-    API->>PG: lock offer; PENDING and expires_at > now()?
+    API->>PG: lock offer · PENDING and expires_at > now()?
     alt expired
         API->>PG: offer EXPIRED, reservation RELEASED, job QUEUED(now)
         API-->>Rider: 409 OFFER_EXPIRED
     else valid
-        API->>PG: offer ACCEPTED; INSERT assignment; lock order, set rider_id; job COMPLETED
+        API->>PG: offer ACCEPTED · INSERT assignment · lock order, set rider_id · job COMPLETED
         API-->>Rider: 200 {status: ACCEPTED, assignment_id}
     end
 ```
