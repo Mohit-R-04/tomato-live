@@ -2,6 +2,7 @@ package com.tomato.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tomato.auth.JwtAuthFilter;
+import com.tomato.ratelimit.RateLimitFilter;
 import com.tomato.common.exception.ErrorResponse;
 import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletResponse;
@@ -28,11 +29,14 @@ import java.util.List;
 public class SecurityConfig {
 
     private final JwtAuthFilter jwtAuthFilter;
+    private final RateLimitFilter rateLimitFilter;
     private final ObjectMapper objectMapper;
     private final TomatoProperties properties;
 
-    public SecurityConfig(JwtAuthFilter jwtAuthFilter, ObjectMapper objectMapper, TomatoProperties properties) {
+    public SecurityConfig(JwtAuthFilter jwtAuthFilter, RateLimitFilter rateLimitFilter, ObjectMapper objectMapper,
+                          TomatoProperties properties) {
         this.jwtAuthFilter = jwtAuthFilter;
+        this.rateLimitFilter = rateLimitFilter;
         this.objectMapper = objectMapper;
         this.properties = properties;
     }
@@ -63,7 +67,9 @@ public class SecurityConfig {
                                 "UNAUTHENTICATED", "Authentication required", request.getRequestURI()))
                         .accessDeniedHandler((request, response, deniedException) -> writeError(response, 403,
                                 "FORBIDDEN", "You do not have permission to perform this action", request.getRequestURI())))
-                .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class);
+                .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
+                // Bonus: rate limiting runs after authentication so buckets are keyed by user id.
+                .addFilterAfter(rateLimitFilter, JwtAuthFilter.class);
         return http.build();
     }
 

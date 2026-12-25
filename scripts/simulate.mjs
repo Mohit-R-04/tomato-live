@@ -111,6 +111,22 @@ async function main() {
 
   // --- order producer, paced across the window ---
   const produced = [];
+  const ownerToken = new Map();
+  // Detector: continuously polls still-unassigned orders (concurrently, each with its owner's token)
+  // so measured latency is the dispatch latency plus at most one 250 ms sweep, not the drain time.
+  let detecting = true;
+  const detector = (async () => {
+    while (detecting) {
+      const pending = produced.filter((id) => !assignedAt.has(id));
+      await Promise.all(pending.map(async (id) => {
+        try {
+          const res = await api('GET', `/api/orders/${id}`, ownerToken.get(id));
+          if (res.json?.rider_id && !assignedAt.has(id)) assignedAt.set(id, Date.now());
+        } catch { /* transient error: next sweep retries */ }
+      }));
+      await sleep(250);
+    }
+  })();
   const start = Date.now();
   for (let i = 0; i < ORDERS; i++) {
     const due = start + (i * DURATION_S * 1000) / ORDERS;
@@ -131,22 +147,18 @@ async function main() {
     const ready = await api('POST', `/api/orders/${order.id}/status`, restaurant.token, { status: 'READY' });
     if (ready.status === 200) {
       readyAt.set(order.id, Date.now());
+      ownerToken.set(order.id, customer.token);
       produced.push(order.id);
     }
   }
 
-  // --- drain ---
+  // --- drain: wait until the detector has seen every produced order assigned (or 25 s) ---
   const drainDeadline = Date.now() + 25_000;
-  while (Date.now() < drainDeadline) {
-    let assigned = 0;
-    for (const id of produced) {
-      if (assignedAt.has(id)) { assigned++; continue; }
-      const res = await api('GET', `/api/orders/${id}`, customers[0].token);
-      if (res.json?.rider_id) { assignedAt.set(id, Date.now()); assigned++; }
-    }
-    if (assigned >= produced.length) break;
-    await sleep(500);
+  while (Date.now() < drainDeadline && produced.some((id) => !assignedAt.has(id))) {
+    await sleep(250);
   }
+  detecting = false;
+  await detector;
   running = false;
   await Promise.allSettled(riderLoops);
 

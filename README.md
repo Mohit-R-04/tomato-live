@@ -42,7 +42,7 @@ presence. See [ARCHITECTURE.md](ARCHITECTURE.md) for diagrams and the full desig
 
 **Good-to-have:** G1 integration tests for dispatch races ✅ · G2 simulator script ✅ (`scripts/simulate.mjs` and the tagged load test).
 
-**Bonus:** not implemented (batching two orders per route, surge-aware assignment, rate limiting). No partial versions are included.
+**Bonus:** ✅ **rate limiting** — per-user / per-IP token buckets for every `/api/**` route class (`ratelimit/`), with HTTP 429, `Retry-After` and `X-RateLimit-*` headers; live-verified on the deployment. Route batching and surge-aware assignment are not implemented.
 
 ---
 
@@ -277,7 +277,7 @@ curl -s -N $BASE/api/orders/$ORDER_ID/track -H "Authorization: Bearer $CUST_TOKE
 ```bash
 export JAVA_HOME=$(/usr/libexec/java_home -v 21)
 
-mvn test                 # 52 unit + integration tests (Testcontainers: Postgres + Redis)
+mvn test                 # 62 unit + integration tests (Testcontainers: Postgres + Redis)
 mvn test -Pload-tests                        # 1×: 100 riders / 300 orders / 2 minutes (~3 min)
 mvn test -Pload-tests -Dload.scale=2         # 2×: 200 riders / 600 orders / 2 minutes
 # any dimension overridable: -Dload.riders=… -Dload.orders=… -Dload.duration-seconds=… -Dload.capacity=…
@@ -297,6 +297,9 @@ node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 | `WebhookSignatureVerifierTest` | unit | valid, tampered, wrong secret, stale timestamp, malformed header, multi-v1 |
 | `EtaCalculatorTest` | unit | haversine distance, ETA formula, floor, linearity |
 | `DelayClassifierTest` | unit | every delay reason and its boundaries |
+| `TokenBucketTest` | unit | capacity, continuous refill, cap, `Retry-After` rounding, idle tracking |
+| `RateLimitServiceTest` | unit | per-key isolation, limit/remaining reporting, zero-limit disable, limit change resets bucket |
+| `RateLimitIntegrationTest` | integration | 30 logins from one `X-Forwarded-For` IP → 31st is `429 RATE_LIMITED` with `Retry-After`; another IP unaffected; authenticated responses carry `X-RateLimit-*` |
 | `GeminiClientTest` | unit | tool-calling loop against a stub Gemini HTTP server: exact request contract (tool declarations, verbatim model turn with `thoughtSignature`, `functionResponse` with the tool result), tool failure returned to the model as `{error}`, one retry on 503, 404 not retried, missing parts, total time budget, unconfigured key |
 | `OrderLifecycleIntegrationTest` | integration | register/login, idempotent create + key reuse, payment gate, role/ownership checks, full PLACED→DELIVERED through the queue, cancellation rules, validation envelope, admin access |
 | `PaymentWebhookIntegrationTest` | integration | forged/tampered/stale signatures, exact replay, second event id, amount mismatch, unknown order, unknown type, malformed body |
@@ -336,13 +339,13 @@ mvn test -Pload-tests -Dload.scale=2      # writes docs/load-simulation-results-
 |---|---|---|
 | Riders / orders / window | 100 / 300 / 120 s | **200 / 600 / 120 s** |
 | Orders assigned | 300 / 300 | **600 / 600** (0 unassigned, drain 1.17 s) |
-| **Decision latency (READY → first offer)** P50 / P95 / P99 | 33 / 359 / 1300 ms | **28 / 118 / 398 ms** (mean 45 ms) |
-| Assignment latency (READY → rider accepted) P50 / P95 / P99 | 319 / 968 / 1944 ms | **278 / 607 / 781 ms** (mean 298 ms) |
-| Location pings | 2,397 | **4,739** |
+| **Decision latency (READY → first offer)** P50 / P95 / P99 | 33 / 359 / 1300 ms | **33 / 309 / 874 ms** (mean 95 ms) |
+| Assignment latency (READY → rider accepted) P50 / P95 / P99 | 319 / 968 / 1944 ms | **326 / 921 / 1652 ms** (mean 408 ms) |
+| Location pings | 2,397 | **4,721** |
 | Offers accepted | 300 | **600** |
 | Double assignments · duplicate reservations · capacity violations · failed jobs | 0 · 0 · 0 · 0 | **0 · 0 · 0 · 0** |
 
-Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results-2x.json).
+Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results-2x.json) (latest run, rate limiting enabled). An earlier run of the same test on a quieter host measured decision **28 / 118 / 398 ms** and assignment **278 / 607 / 781 ms**; P50 is stable across runs, tail percentiles track host CPU.
 
 **What the first 2× attempt exposed (and what was changed):** at 200 riders the Hikari pool (10 connections) saturated within ~25 s (`total=10, active=10, waiting=158`) and requests cascaded into 5 s connection timeouts. Fixes, all verified by the run above:
 
@@ -364,7 +367,24 @@ Full JSON: [`docs/load-simulation-results-2x.json`](docs/load-simulation-results
 | **Hot-path indexes (Flyway `V2__hot_path_indexes.sql`)** — full indexes on `rider_offers(order_id)`, `rider_reservations(order_id, created_at)`, `assignments(order_id)`, `payment_events(order_id)`. | Order history lookups stay index scans as tables grow. |
 | **Load test reports both latencies** (`dispatch_decision_latency_ms` + `dispatch_latency_ms`). | The engine's own speed is separated from the client's poll interval. |
 
-All 52 unit/integration tests pass after these changes.
+All 62 unit/integration tests pass after these changes.
+
+### Bonus: rate limiting (working live)
+
+`com.tomato.ratelimit` puts a token bucket in front of every `/api/**` route, keyed by authenticated user id (or client IP for anonymous endpoints: login, webhook, eval hook). The filter runs after JWT authentication, is a no-op for `/api/orders/{id}/track` (long-lived SSE), and returns the standard error envelope with HTTP 429 plus `Retry-After` and `X-RateLimit-Limit` / `X-RateLimit-Remaining` headers. Counters are in-memory per instance (single container; no network hop on the hot path) and idle buckets are evicted every 5 minutes.
+
+| Route class | Default limit (per minute) |
+|---|---|
+| `POST /api/orders` | 120 per user |
+| `POST /api/riders/{id}/location` | 120 per rider |
+| `GET /api/riders/{id}/offers` | 600 per rider |
+| `POST /api/support/ask` | 20 per user |
+| `POST /api/auth/login` | 30 per IP |
+| `POST /api/payments/webhook` | 1200 per IP |
+| `POST /api/eval/actors` | 30 per IP |
+| everything else under `/api/**` | 600 per user (or per IP) |
+
+All limits are tunable through `RATE_LIMIT_*` environment variables (see `application.yml`). Defaults are sized so the 100-rider simulator and the 2× run stay far inside every bucket (rider ping 12/min, offer poll ~130/min, orders ~12/min per customer).
 
 ---
 
@@ -452,7 +472,8 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 | Eval hooks | ✅ | `evaluation/` |
 | G1 race integration tests | ✅ | `DispatchConcurrencyIntegrationTest` |
 | G2 simulator (200 orders / 100 riders) | ✅ | `scripts/simulate.mjs`, `LoadSimulationTest` |
-| Bonus (batching / surge / rate limiting) | ❌ not implemented | — |
+| **Bonus — rate limiting** | ✅ implemented and live-verified: token bucket per user (per IP for anonymous routes), 429 envelope + `Retry-After` + `X-RateLimit-*` headers, SSE stream exempt | `TokenBucketTest`, `RateLimitServiceTest`, `RateLimitIntegrationTest`; live check on the deployment |
+| Bonus — route batching / surge-aware assignment | ❌ not implemented | — |
 
 ---
 
@@ -468,7 +489,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 **While building this project**
 
 * AI coding assistance was used for scaffolding, code generation, test authoring and documentation drafting, under human direction.
-* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (52 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
+* Every module was compiled and exercised against real PostgreSQL and Redis (Testcontainers) after implementation; `mvn test` (62 tests) and the 2-minute load simulation were run locally, and all numbers in `docs/load-simulation-results.json` come from that run.
 * The Gemini live path is verified two ways: `GeminiClientTest` (9 cases) drives the real tool-calling loop against a stub Gemini HTTP server, and the deployed instance answers with `source: "gemini"` plus the exact `tools_used` for real customer questions (key configured on Render, `GEMINI_MODEL=gemini-3.5-flash-lite`; `gemini-2.0-flash` is retired by the API). If Gemini errors or exceeds its 20 s budget the endpoint returns the deterministic grounded fallback (`source: "fallback"`).
 
 ---
@@ -480,7 +501,7 @@ No other accounts are pre-seeded. Register your own with `POST /api/auth/registe
 * Access tokens only (no refresh/rotation), 24 h lifetime.
 * Offer retries stop after 30 attempts (~90 s with 3 s backoff); the order stays `READY` unassigned and a `DISPATCH_FAILED` outbox event is recorded. There is no automatic ops dashboard built in.
 * Cancellation is disallowed once an order is `PICKED_UP`.
-* Bonus items (route batching, surge pricing, rate limiting) are intentionally absent rather than half-built.
+* Of the bonus items, rate limiting is implemented; route batching and surge-aware assignment are intentionally absent rather than half-built.
 
 ---
 

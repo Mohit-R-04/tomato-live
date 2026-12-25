@@ -109,6 +109,17 @@ tomato:
     emitter-timeout-ms: 1800000
   support:
     max-tool-rounds: 4
+  # Bonus feature: per-user / per-IP token-bucket rate limits (requests per minute).
+  rate-limit:
+    enabled: ${RATE_LIMIT_ENABLED:true}
+    default-per-minute: ${RATE_LIMIT_DEFAULT_PER_MINUTE:600}
+    orders-per-minute: ${RATE_LIMIT_ORDERS_PER_MINUTE:120}
+    location-per-minute: ${RATE_LIMIT_LOCATION_PER_MINUTE:120}
+    offers-per-minute: ${RATE_LIMIT_OFFERS_PER_MINUTE:600}
+    login-per-minute: ${RATE_LIMIT_LOGIN_PER_MINUTE:30}
+    support-per-minute: ${RATE_LIMIT_SUPPORT_PER_MINUTE:20}
+    webhook-per-minute: ${RATE_LIMIT_WEBHOOK_PER_MINUTE:1200}
+    eval-per-minute: ${RATE_LIMIT_EVAL_PER_MINUTE:30}
   gemini:
     api-key: ${GEMINI_API_KEY:}
     model: ${GEMINI_MODEL:gemini-3.5-flash-lite}

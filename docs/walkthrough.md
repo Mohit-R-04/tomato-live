@@ -34,7 +34,7 @@ Walk the sequence diagram (ARCHITECTURE.md §5):
 1. **READY → job, atomically.** `DispatchService.enqueueForReadyOrder` inserts `dispatch_jobs … ON CONFLICT DO NOTHING`
    in the READY transaction. HTTP returns immediately; nothing matches riders in the request thread.
    After the commit an `afterCommit` hook publishes `DispatchWakeupEvent`; the worker schedules an immediate
-   poll on its executor (never the HTTP thread), so the offer exists ~28 ms (P50) after READY instead of
+   poll on its executor (never the HTTP thread), so the offer exists ~30 ms (P50) after READY instead of
    waiting for the 100 ms poll tick — the scheduled poll stays as the safety net.
 2. **Queue = Postgres + `FOR UPDATE SKIP LOCKED`.** `DispatchWorker` polls every 100 ms, claims a batch with
    `status='RUNNING', locked_until = now()+15s, attempts+1`, and runs them on a bounded pool. A dead
@@ -70,8 +70,8 @@ raw-SQL constraint attacks) and the load simulation — 100 riders, 300 orders, 
 0 capacity violations, 0 failed jobs** (`docs/load-simulation-results.json`).
 
 *Double-load headroom:* the same simulation at **2× (200 riders, 600 orders, 120 s)**:
-**600/600 assigned, P50 312 ms, P95 645 ms, P99 847 ms, 0 double assignments, 0 duplicate reservations,
-0 capacity violations, 0 failed jobs** (`docs/load-simulation-results-2x.json`). The first 2× run saturated the
+**600/600 assigned, assignment P50 326 ms, P95 921 ms, P99 1652 ms; engine decision latency P50 33 ms,
+P95 309 ms, P99 874 ms; 0 double assignments, 0 duplicate reservations, 0 capacity violations, 0 failed jobs** (`docs/load-simulation-results-2x.json`). The first 2× run saturated the
 10-connection pool; the fix was pool 25 + Tomcat 300 threads + collapsing the two hottest queries (offers poll
 and location ping) to one statement each — worth mentioning as evidence of load-driven tuning rather than guessing.
 
@@ -112,10 +112,10 @@ and location ping) to one statement each — worth mentioning as evidence of loa
 
 ## 18:00 – 20:00  Results, limits, what I would do next
 
-* `mvn test` → 52/52 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
+* `mvn test` → 62/62 on Testcontainers Postgres 16 + Redis 7; `-Pload-tests` → the numbers above; prod smoke
   script `scripts/prod-smoke.mjs` against the live Render URL.
 * Honest limits: ETA is straight-line; SSE hub is in-process (multi-instance needs shared pub/sub);
-  free-tier cold starts; bonus (batching, surge, rate limiting) deliberately not built; Gemini path needs a key.
+  free-tier cold starts; of the bonus items, rate limiting is implemented and live-verified (429 + Retry-After + X-RateLimit headers); route batching and surge-aware assignment are not built.
 * Next with more time: Redis pub/sub or LISTEN/NOTIFY for cross-instance SSE, stale-offer re-offer after
   full circle, per-rider route batching (capacity is already modelled as ≥ 2 slots), rate limiting at the gateway.
 

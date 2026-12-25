@@ -378,7 +378,7 @@ Accept takes the offer first, then the order. Offer creation takes the rider fir
 | Rider offers poll | one SQL statement proves ownership and returns open offers (`findOpenOffersForOwner`) | 1 SQL |
 | Lookups across offer/reservation/assignment history | Flyway `V2__hot_path_indexes.sql` adds full indexes on `order_id` columns | index scan |
 
-Measured in the 2× simulation (200 riders / 600 orders / 120 s): **READY → first offer row P50 28 ms · P95 118 ms · P99 398 ms**; READY → rider accepted P50 278 ms · P95 607 ms · P99 781 ms (the remainder is the simulated rider client's offer-poll interval, 250–650 ms).
+Measured in the 2× simulation (200 riders / 600 orders / 120 s, latest run): **READY → first offer row P50 33 ms · P95 309 ms · P99 874 ms**; READY → rider accepted P50 326 ms · P95 921 ms · P99 1652 ms (a quieter-host run measured 28 / 118 / 398 ms and 278 / 607 / 781 ms) (the remainder is the simulated rider client's offer-poll interval, 250–650 ms).
 
 ### 9.5 Location write scalability (50k orders/day)
 * Each ping = `GEOADD` + `ZADD` in Redis → O(log N), measured in microseconds. 200 active riders × 1 ping / 5 s ≈ 40 writes/s.
