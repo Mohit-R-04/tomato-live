@@ -7,38 +7,7 @@ webhooks, asynchronous rider dispatch, live tracking and a grounded support assi
 
 ## 1. Overview
 
-```mermaid
-flowchart LR
-    C["Customer app"] -->|"REST + SSE"| API
-    R["Restaurant app"] -->|"REST"| API
-    D["Rider app<br/>ping every 5 s"] -->|"REST"| API
-    P["Payment provider"] -->|"signed webhook"| API
-
-    subgraph APP["Tomato Live (single Spring Boot process)"]
-        API["REST API<br/>auth · orders · riders · payments · tracking · support"]
-        Q[("dispatch_jobs<br/>FOR UPDATE SKIP LOCKED")]
-        W["DispatchWorker"]
-        EX["OfferExpiryScheduler<br/>30 s TTL"]
-        OFF["RiderOfflineScheduler<br/>60 s heartbeat"]
-        OB["OutboxPublisher"]
-        TR["Tracking hub<br/>SseEmitter per order"]
-    end
-
-    API -->|"READY: enqueue in same tx"| Q
-    API -->|"orders, offers, reservations"| PG[(PostgreSQL)]
-    API -->|"GEOADD + heartbeat"| RD[(Redis GEO)]
-    W -->|"claim"| Q
-    W -->|"GEOSEARCH nearest fresh riders"| RD
-    W -->|"reserve seat + create offer"| PG
-    EX --> PG
-    OFF --> RD
-    OFF -->|"mark offline"| PG
-    OB -->|"poll outbox"| PG
-    OB -->|"status events"| TR
-    W -->|"location / eta"| TR
-    TR -->|"text/event-stream"| C
-    API -->|"tool calls"| GEM["Gemini API"]
-```
+![Tomato Live architecture](docs/architecture.svg)
 
 | Store | Owns | Why |
 |---|---|---|

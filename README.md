@@ -20,34 +20,7 @@ An order moves through `PLACED → ACCEPTED → READY → PICKED_UP → DELIVERE
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    C["Customer app"] -->|"REST + SSE"| API
-    R["Restaurant app"] -->|"REST"| API
-    D["Rider app<br/>ping every 5 s"] -->|"REST"| API
-    P["Payment provider"] -->|"signed webhook"| API
-
-    subgraph APP["Tomato Live — one Spring Boot process"]
-        API["REST API"]
-        Q[("dispatch_jobs<br/>SKIP LOCKED queue")]
-        W["Dispatch worker"]
-        EX["Offer expiry (30 s)"]
-        OFF["Offline sweep (60 s)"]
-        SSE["Tracking hub<br/>SseEmitter per order"]
-    end
-
-    API -->|"READY: enqueue in same tx"| Q
-    API --> PG[(PostgreSQL)]
-    API --> RD[(Redis GEO)]
-    W --> Q
-    W -->|"GEOSEARCH nearest fresh riders"| RD
-    W -->|"reserve seat + create offer"| PG
-    W -->|"location / eta"| SSE
-    EX --> PG
-    OFF --> RD
-    API -->|"tool calls"| GEM["Gemini"]
-    SSE --> C
-```
+![Tomato Live architecture](docs/architecture.svg)
 
 PostgreSQL is the source of truth: orders, offers, reservations, assignments, jobs and the payment ledger. The rules that must never break are enforced there — row locks, partial unique indexes and a capacity trigger — not in application memory. Redis only holds what changes every few seconds: live rider positions (`GEO`) and heartbeats (`ZSET`).
 
@@ -243,6 +216,6 @@ src/main/java/com/tomato/
 src/main/resources/db/migration/    V1 schema · V2 hot-path indexes · V3 batching + surge
 src/test/java/com/tomato/           68 tests
 scripts/                            simulate.mjs · prod-smoke.mjs · keep-alive.mjs
-docs/load-simulation-results-2x.json
+docs/architecture.svg · docs/load-simulation-results-2x.json
 Dockerfile · docker-compose.yml · render.yaml · .env.example · ARCHITECTURE.md
 ```
