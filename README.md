@@ -469,10 +469,33 @@ node scripts/prod-smoke.mjs https://tomato-live-6udm.onrender.com
 
 It creates one disposable actor set (1 rider, 1 restaurant, 2 customers) and one order, drives it to `DELIVERED`, and checks: health, actors, ping 202, create 201 (`total 450`), replay 200 same id, payload reuse 409, cross-customer 403, pre-payment ACCEPTED 409, stale webhook 401, signed webhook `processed`, order `PAID`, replayed webhook `duplicate`, ACCEPTED, READY, dispatch offer, accept (assignment created, `rider_id` set, offers empty), SSE stream open + `snapshot` + `location` + `eta` + `PICKED_UP` + `DELIVERED` + stream close, support answer from tools, final `DELIVERED`, terminal 409.
 
+### Keeping the free instance warm (no cold starts)
+
+Render spins a Free web service down after **15 minutes with no inbound traffic** ([docs](https://render.com/docs/free)). The fix is a tiny external request on a shorter interval: any HTTP hit counts as traffic and resets the idle timer.
+
+**Included and live: GitHub Actions keep-alive** — `.github/workflows/keep-alive.yml` runs on `cron: '*/5 * * * *'` (plus manual `workflow_dispatch`) and does `GET /health` with 3 attempts of up to 90 s each, so even if the service happens to be waking, the run waits for it and fails loudly if it does not come back. GitHub's minimum cron granularity is 5 minutes, and 5 minutes leaves two missed runs of margin under the 15-minute idle window. Verified by manually dispatching the workflow (run history: `gh run list --workflow=keep-alive.yml`).
+
+```bash
+gh workflow run keep-alive.yml          # trigger one ping now
+gh run list --workflow=keep-alive.yml   # check results (each run logs HTTP code + response time)
+```
+
+Alternatives if GitHub Actions is not suitable (any one is enough):
+
+| Option | How | Notes |
+|---|---|---|
+| `cron-job.org` / UptimeRobot (free) | Monitor `https://tomato-live-6udm.onrender.com/health` every 5 min | Runs outside GitHub; account signup needed |
+| Any always-on machine | `node scripts/keep-alive.mjs` (loops every 10 min) or `node scripts/keep-alive.mjs --once` from cron / Task Scheduler | Included in the repo; exit code 1 on failure |
+| Render paid instance | Upgrade off Free | No idle spin-down at all; removes the 750-hour cap |
+
+**Free instance-hours budget (important):** a Render workspace gets **750 free instance hours per calendar month**, and a running (not spun-down) service consumes them continuously; exhausting them pauses every Free web service in the workspace until the 1st. A month is ~730 hours, so keeping this one service awake 24/7 uses almost the whole budget (~20 h left for deploys/restarts) and leaves nothing for a second free service. If you share the workspace or want headroom, restrict the pings to a window — e.g. every 5 minutes only during 08:00–23:00 IST by changing the cron to `*/5 2-17 * * *` (UTC) — and accept a cold start outside it.
+
+Other caveats: GitHub pauses scheduled workflows in a public repo after **60 days of no repository activity** (re-enable from the Actions tab, or push any commit); GitHub can delay a scheduled run by a few minutes at peak times (the 5-minute cadence absorbs that); Render can still restart a free instance at any time (deploys, maintenance) regardless of pings.
+
 ### Free-tier limitations (honest notes)
 
 * **Render build network:** Render's shared builders are intermittently rate-limited by Maven Central (HTTP 429), so the Dockerfile points Maven at Google's full Central mirror (`docker/settings.xml`) and retries, falling back to default Central on the last attempt; it also builds in a single pass with `-Dmaven.test.skip=true` so test-scope artifacts are never fetched during an image build.
-* **Render free instances sleep** after ~15 minutes idle; the first request afterwards takes ~30–60 s to cold start. Webhooks/SSE during sleep will fail until it wakes.
+* **Render free instances sleep** after ~15 minutes without inbound traffic; the first request afterwards takes ~30–60 s to cold start (webhooks/SSE during sleep fail until it wakes). **Mitigated: a GitHub Actions keep-alive pings `/health` every 5 minutes** — see "Keeping the free instance warm" below.
 * Free Render has **512 MB RAM**; the Dockerfile defaults to `MaxRAMPercentage=70` and Serial GC so the Spring Boot process fits. Postgres/Redis are external, so only the JVM lives in that 512 MB.
 * **Neon free** suspends computes when idle; first query after suspend has a short wake-up. Connection limits are low → `DB_POOL_SIZE=10`.
 * **Upstash free** has a monthly command budget; the simulation and live pings consume commands (2 per ping). Riders' 5 s pings are the dominant consumer.
