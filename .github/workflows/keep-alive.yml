@@ -1,13 +1,19 @@
 name: Keep-alive
 
 # Render's free plan spins a web service down after 15 minutes without inbound
-# traffic, and the next request then pays a ~3-4 minute cold start. This workflow
-# sends a tiny GET /health every 5 minutes so the instance stays warm 24/7.
-# 5 minutes (GitHub's minimum cron granularity) leaves two missed runs of margin
-# under Render's 15-minute idle window, even when GitHub delays a scheduled run.
+# traffic, and a cold start takes ~3-4 minutes.
+#
+# GitHub's cron scheduler is best-effort: a `*/5` schedule does not actually
+# fire every 5 minutes (it can be delayed by hours), and every run that landed
+# on a sleeping instance failed while waiting for the boot. So each run here is
+# a keep-alive *session* instead of a single ping: it pings /health every 4
+# minutes for ~5h48m, waits patiently while an instance wakes, and exits 0 as
+# long as it got at least one healthy response. The next scheduled run (every
+# 6 h) queues behind the current session, so coverage stays continuous without
+# overlapping runs or cancelled-run notifications.
 on:
   schedule:
-    - cron: '*/5 * * * *'
+    - cron: '17 */6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -20,28 +26,29 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 356
     steps:
-      - name: Ping /health (retry while the instance wakes)
-        # A spun-down free instance wakes on the first request and then answers 502/000
-        # for ~2-4 minutes while Spring Boot starts on the 0.1-CPU free instance, so this
-        # retries for up to ~10 minutes before declaring the run failed.
+      - name: Ping /health for the length of the session
         env:
           APP_URL: https://tomato-live-6udm.onrender.com
         run: |
+          session=$(( 5 * 3600 + 48 * 60 ))
           start=$(date +%s)
-          for attempt in 1 2 3 4 5 6 7 8; do
-            out=$(curl -sS -o /tmp/health.json -w '%{http_code} %{time_total}' --max-time 60 "$APP_URL/health" 2>/dev/null || echo "000 0")
+          ok=0
+          while [ $(( $(date +%s) - start )) -lt $session ]; do
+            out=$(curl -sS -o /tmp/health.json -w '%{http_code} %{time_total}' --max-time 45 "$APP_URL/health" 2>/dev/null || echo "000 0")
             code=${out%% *}
             secs=${out##* }
             elapsed=$(( $(date +%s) - start ))
-            echo "attempt $attempt: HTTP $code in ${secs}s (elapsed ${elapsed}s)"
             if [ "$code" = "200" ]; then
-              cat /tmp/health.json; echo
-              echo "instance is awake and healthy after ${elapsed}s"
-              exit 0
+              ok=$((ok + 1))
+              echo "$(date -u +%H:%M:%S) +${elapsed}s  HTTP 200 in ${secs}s  (healthy pings: $ok)"
+              sleep 240
+            else
+              # 502/000 while a sleeping instance boots (~3-4 min). Expected; keep trying.
+              echo "$(date -u +%H:%M:%S) +${elapsed}s  HTTP $code in ${secs}s  waiting for the instance"
+              sleep 20
             fi
-            sleep 20
           done
-          echo "keep-alive failed: /health did not return 200 within 8 attempts"
-          exit 1
+          echo "session over after ${elapsed}s: $ok healthy pings"
+          [ "$ok" -gt 0 ]

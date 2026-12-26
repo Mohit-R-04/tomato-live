@@ -186,7 +186,7 @@ Everything is environment-driven — see [.env.example](.env.example) for the fu
 
 The live instance runs on free tiers: **Render** (Docker) in Singapore, **Neon** Postgres, **Upstash** Redis (Mumbai) and a Gemini API key. `render.yaml` describes the service; `Dockerfile` is a multi-stage build with a Maven Central mirror fallback.
 
-Render's free plan spins a service down after 15 minutes without traffic, and a cold start here takes ~3–4 minutes. `.github/workflows/keep-alive.yml` pings `/health` every 5 minutes and waits through a boot if it catches one. Sharing the workspace's 750 monthly instance hours with other services? Narrow the cron to the hours you care about (for example `*/5 2-17 * * *` is 08:00–23:00 IST). `scripts/keep-alive.mjs` does the same job from any always-on machine.
+Render's free plan spins a service down after 15 minutes without traffic, and a cold start here takes ~3–4 minutes. GitHub's cron is best-effort (a `*/5` schedule can slip by hours), so `.github/workflows/keep-alive.yml` runs as a keep-alive *session*: one job pings `/health` every 4 minutes for ~5h48m, waits through a boot if it lands on a sleeping instance, and the next session (every 6 h) queues behind it. To save the workspace's 750 monthly instance hours, narrow the cron to the hours you care about (for example `17 2-17 * * *` is 08:00–23:00 IST). `scripts/keep-alive.mjs` does the same job from any always-on machine.
 
 The `Dockerfile` points Maven at Google's Central mirror because Render's shared builders get rate-limited by Maven Central (HTTP 429). On the free instance: 512 MB RAM (`MaxRAMPercentage=70`, Serial GC), `DB_POOL_SIZE=10`, and the Upstash round trip adds ~0.9 s to a location ping from Singapore to Mumbai.
 
